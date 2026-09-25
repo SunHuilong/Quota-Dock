@@ -20,14 +20,6 @@ function rawAuthorizationHeaders(apiKey, extraHeaders) {
   };
 }
 
-function apiKeyHeaders(apiKey, extraHeaders) {
-  return {
-    ...DEFAULT_HEADERS,
-    "x-api-key": apiKey,
-    ...(extraHeaders || {})
-  };
-}
-
 function numberValue(value, label) {
   if (value === undefined || value === null || (typeof value === "string" && !value.trim())) {
     return null;
@@ -143,7 +135,6 @@ function simplePreset(definition) {
 module.exports = {
   bearerHeaders,
   rawAuthorizationHeaders,
-  apiKeyHeaders,
   numberValue,
   firstValue,
   firstNumber,

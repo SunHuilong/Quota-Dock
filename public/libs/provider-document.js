@@ -5,17 +5,13 @@ const {
   BALANCE_ROUTE,
   DEFAULT_JSON_PATHS,
   DEFAULT_PRICE_MULTIPLIER,
-  DEFAULT_TEMPLATE_ID,
   DEFAULT_UNIT,
   PROVIDER_MODE_OFFICIAL,
   PROVIDER_MODE_RELAY,
   REQUEST_METHOD_GET,
-  TEMPLATE_CUSTOM,
   clampRefreshInterval,
   getDefaultAdvancedBodyText,
   getDefaultAdvancedHeadersText,
-  getProviderTemplate,
-  getProviderTemplates,
   normalizeQuotaSnapshot
 } = require("./quota-core.js");
 
@@ -44,37 +40,37 @@ function decodeLegacyMode(value) {
   const mode = String(value || "").trim().toLowerCase();
 
   if (!mode || mode === "standard" || mode === PROVIDER_MODE_RELAY) {
-    return { mode: PROVIDER_MODE_RELAY, legacyTemplateId: DEFAULT_TEMPLATE_ID, error: "" };
+    return { mode: PROVIDER_MODE_RELAY, legacyTemplateId: "openai-usage", error: "" };
   }
   if (mode === "advanced") {
-    return { mode: PROVIDER_MODE_RELAY, legacyTemplateId: TEMPLATE_CUSTOM, error: "" };
+    return { mode: PROVIDER_MODE_RELAY, legacyTemplateId: "custom", error: "" };
   }
   if (mode === PROVIDER_MODE_OFFICIAL) {
-    return { mode: PROVIDER_MODE_OFFICIAL, legacyTemplateId: DEFAULT_TEMPLATE_ID, error: "" };
+    return { mode: PROVIDER_MODE_OFFICIAL, legacyTemplateId: "custom", error: "" };
   }
 
   return {
     mode: PROVIDER_MODE_RELAY,
-    legacyTemplateId: TEMPLATE_CUSTOM,
+    legacyTemplateId: "custom",
     error: `未知站点模式：${mode}`
   };
 }
 
-function decodeTemplateId(value, legacyTemplateId) {
-  const templateId = String(value || "").trim();
-  const knownIds = new Set(getProviderTemplates().map((template) => template.id));
-
-  if (knownIds.has(templateId)) {
-    return { templateId, error: "" };
+// Only the read boundary knows historical templates. Materialize their defaults
+// before writing a self-contained professional configuration.
+function legacyJsonPaths(templateId) {
+  if (templateId === "openai-usage") {
+    return { used: "subscription.daily_usage_usd", limit: "subscription.daily_limit_usd" };
   }
-  if (!templateId) {
-    return { templateId: legacyTemplateId, error: "" };
+  if (templateId === "rate-limits") {
+    return {
+      balance: "rate_limits[0].remaining",
+      used: "rate_limits[0].used",
+      limit: "rate_limits[0].limit",
+      resetAt: "rate_limits[0].reset_at"
+    };
   }
-
-  return {
-    templateId: TEMPLATE_CUSTOM,
-    error: `未知专业模式模板：${templateId}`
-  };
+  return {};
 }
 
 function normalizeStoredSnapshot(snapshot, defaultUnit) {
@@ -155,11 +151,7 @@ function decodeSnapshot(doc, defaultUnit) {
 function decodeProviderDocument(rawDocument) {
   const doc = rawDocument && typeof rawDocument === "object" ? rawDocument : {};
   const modeResult = decodeLegacyMode(doc.mode);
-  const templateResult =
-    modeResult.mode === PROVIDER_MODE_RELAY
-      ? decodeTemplateId(doc.templateId, modeResult.legacyTemplateId)
-      : { templateId: DEFAULT_TEMPLATE_ID, error: "" };
-  const template = getProviderTemplate(templateResult.templateId);
+  const historicalTemplateId = stringValue(doc.templateId, modeResult.legacyTemplateId);
   const defaultUnit = stringValue(doc.defaultUnit || doc.lastUnit, DEFAULT_UNIT);
   const snapshotResult = decodeSnapshot(doc, defaultUnit);
   const legacyValidityError = doc.lastIsValid === false && !doc.lastError ? LEGACY_INVALID_MESSAGE : "";
@@ -167,7 +159,6 @@ function decodeProviderDocument(rawDocument) {
     doc.lastError,
     legacyValidityError,
     modeResult.error,
-    templateResult.error,
     snapshotResult.error
   );
   const common = {
@@ -198,21 +189,21 @@ function decodeProviderDocument(rawDocument) {
   return {
     ...common,
     baseUrl: stringValue(doc.baseUrl, ""),
-    templateId: templateResult.templateId,
-    requestPath: stringValue(doc.requestPath, template.requestPath || BALANCE_ROUTE),
-    requestMethod: stringValue(doc.requestMethod, template.requestMethod || REQUEST_METHOD_GET).toUpperCase(),
-    authPlacement: stringValue(doc.authPlacement, template.authPlacement || AUTH_PLACEMENT_HEADER).toLowerCase(),
+    templateId: "custom",
+    requestPath: stringValue(doc.requestPath, BALANCE_ROUTE),
+    requestMethod: stringValue(doc.requestMethod, REQUEST_METHOD_GET).toUpperCase(),
+    authPlacement: stringValue(doc.authPlacement, AUTH_PLACEMENT_HEADER).toLowerCase(),
     requestHeaders: stringValue(
       doc.requestHeaders,
-      template.requestHeaders || getDefaultAdvancedHeadersText(AUTH_PLACEMENT_HEADER)
+      getDefaultAdvancedHeadersText(AUTH_PLACEMENT_HEADER)
     ),
     requestBody:
       doc.requestBody === undefined || doc.requestBody === null
-        ? template.requestBody || getDefaultAdvancedBodyText(doc.authPlacement || AUTH_PLACEMENT_HEADER)
+        ? getDefaultAdvancedBodyText(doc.authPlacement || AUTH_PLACEMENT_HEADER)
         : String(doc.requestBody),
     jsonPaths: {
       ...DEFAULT_JSON_PATHS,
-      ...template.jsonPaths,
+      ...legacyJsonPaths(historicalTemplateId),
       ...(doc.jsonPaths && typeof doc.jsonPaths === "object" ? doc.jsonPaths : {})
     },
     defaultUnit,

@@ -39,7 +39,6 @@
 
     root.quotaBridge = {
       getSyncState: quotaService.getSyncState,
-      listProviderTemplates: quotaService.listProviderTemplates,
       listOfficialProviderPresets: quotaService.listOfficialProviderPresets,
       listProviders: quotaService.listProviders,
       saveProvider: quotaService.saveProvider,

@@ -126,8 +126,8 @@ function createMcpHandlers(options) {
   async function quotaSupportedPlatforms(input) {
     const source = normalizeToolInput(input, ["category"]);
     const category = source.category === undefined ? null : source.category;
-    if (category !== null && category !== "api" && category !== "plan" && category !== "admin") {
-      throw new TypeError("category 必须是 api、plan 或 admin");
+    if (category !== null && category !== "api" && category !== "plan") {
+      throw new TypeError("category 必须是 api 或 plan");
     }
 
     const presets = await quotaService.listOfficialProviderPresets();

@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const {
   executeOfficialProvider,
   getOfficialProviderPreset,
+  getRetiredOfficialProvider,
   getOfficialProviderPresetSummary,
   listOfficialProviderPresets,
   normalizeOfficialProviderInput
@@ -14,7 +15,6 @@ const {
   AUTH_PLACEMENT_HEADER,
   DEFAULT_JSON_PATHS,
   DEFAULT_PRICE_MULTIPLIER,
-  DEFAULT_TEMPLATE_ID,
   DEFAULT_UNIT,
   PROVIDER_MODE_OFFICIAL,
   PROVIDER_MODE_RELAY,
@@ -22,7 +22,6 @@ const {
   REQUEST_TIMEOUT_MS,
   buildProviderRequestConfig,
   getProviderStatus,
-  getProviderTemplates,
   normalizeProviderInput,
   normalizeProviderMode,
   normalizeQuotaSnapshot,
@@ -51,10 +50,6 @@ function createProviderId() {
 function timestamp(value) {
   const parsed = Date.parse(String(value || ""));
   return Number.isFinite(parsed) ? parsed : -Infinity;
-}
-
-function clone(value) {
-  return JSON.parse(JSON.stringify(value));
 }
 
 function createQuotaService(options) {
@@ -107,10 +102,6 @@ function createQuotaService(options) {
     return { state, label: labels[String(state)] || "未知同步状态" };
   }
 
-  async function listProviderTemplates() {
-    return clone(getProviderTemplates());
-  }
-
   async function listPresetSummaries() {
     return listOfficialProviderPresets();
   }
@@ -122,6 +113,7 @@ function createQuotaService(options) {
     const officialPreset =
       doc.mode === PROVIDER_MODE_OFFICIAL ? getOfficialProviderPreset(doc.officialPresetId) : null;
     const officialSummary = officialPreset ? getOfficialProviderPresetSummary(officialPreset) : null;
+    const retiredPreset = doc.mode === PROVIDER_MODE_OFFICIAL ? getRetiredOfficialProvider(doc.officialPresetId) : null;
     const primarySnapshotMeter =
       doc.snapshot && doc.snapshot.meters.find((meter) => meter.id === doc.snapshot.primaryMeterId);
     const defaultUnit =
@@ -136,10 +128,11 @@ function createQuotaService(options) {
       mode: doc.mode,
       name: doc.name || (officialSummary && officialSummary.name) || "未命名站点",
       officialPresetId: doc.mode === PROVIDER_MODE_OFFICIAL ? doc.officialPresetId : null,
-      officialPresetName: officialSummary ? officialSummary.name : null,
+      officialPresetName: officialSummary ? officialSummary.name : retiredPreset ? retiredPreset.name : null,
       officialPresetAvailable: doc.mode !== PROVIDER_MODE_OFFICIAL || Boolean(officialPreset),
+      officialPresetUnavailableReason: doc.mode === PROVIDER_MODE_OFFICIAL && !officialPreset
+        ? retiredPreset?.reason || "该官方预设不可用，仅展示历史数据" : null,
       baseUrl: doc.mode === PROVIDER_MODE_RELAY ? doc.baseUrl : "",
-      templateId: doc.mode === PROVIDER_MODE_RELAY ? doc.templateId : DEFAULT_TEMPLATE_ID,
       requestPath: doc.mode === PROVIDER_MODE_RELAY ? doc.requestPath : "",
       requestMethod: doc.mode === PROVIDER_MODE_RELAY ? doc.requestMethod : REQUEST_METHOD_GET,
       authPlacement: doc.mode === PROVIDER_MODE_RELAY ? doc.authPlacement : AUTH_PLACEMENT_HEADER,
@@ -224,7 +217,7 @@ function createQuotaService(options) {
       return encodeProviderDocument({
         ...base,
         baseUrl: normalized.baseUrl,
-        templateId: normalized.templateId,
+        templateId: "custom",
         requestPath: normalized.requestPath,
         requestMethod: normalized.requestMethod,
         authPlacement: normalized.authPlacement,
@@ -275,6 +268,10 @@ function createQuotaService(options) {
   async function testProviderRequest(input) {
     const api = requireUtools();
     const id = input && input.id ? String(input.id) : "";
+    const existing = id ? decodeProviderDocument(await store.getProviderDoc(id)) : null;
+    if (existing && existing.mode !== PROVIDER_MODE_RELAY) {
+      throw new Error("当前站点不是专业模式");
+    }
     const normalized = normalizeProviderInput(input, {
       isUpdate: Boolean(id),
       requireJsonPaths: false
@@ -347,6 +344,10 @@ function createQuotaService(options) {
   async function performProviderRefresh(id) {
     const api = requireUtools();
     const rawDoc = await store.getProviderDoc(id);
+    const provider = toRendererProvider(rawDoc);
+    if (!provider.officialPresetAvailable) {
+      return provider;
+    }
     const apiKey = api.dbCryptoStorage.getItem(apiKeyStorageKey(id));
     const checkedAt = new Date(now()).toISOString();
 
@@ -357,7 +358,6 @@ function createQuotaService(options) {
     }
 
     try {
-      const provider = toRendererProvider(rawDoc);
       let snapshot;
 
       if (provider.mode === PROVIDER_MODE_OFFICIAL) {
@@ -401,7 +401,11 @@ function createQuotaService(options) {
       }
 
       return toRendererProvider(
-        await persistRefreshResult(id, checkedAt, { snapshot, lastError: "" })
+        await persistRefreshResult(id, checkedAt, {
+          snapshot,
+          lastError: "",
+          ...(provider.officialPresetId === "deepseek-api" ? { currencyOverride: "" } : {})
+        })
       );
     } catch (error) {
       return toRendererProvider(
@@ -455,12 +459,15 @@ function createQuotaService(options) {
   }
 
   function selectRefreshDocs(docs, scope, providerIds) {
-    if (scope === "all") {
-      return docs;
-    }
-    if (scope === "due") {
+    if (scope === "all" || scope === "due") {
       const currentTime = now();
-      return docs.filter((doc) => shouldRefreshProvider(decodeProviderDocument(doc), currentTime));
+      return docs.filter((rawDoc) => {
+        const doc = decodeProviderDocument(rawDoc);
+        if (doc.mode === PROVIDER_MODE_OFFICIAL && !getOfficialProviderPreset(doc.officialPresetId)) {
+          return false;
+        }
+        return scope === "all" || shouldRefreshProvider(doc, currentTime);
+      });
     }
 
     const ids = Array.isArray(providerIds) ? providerIds : [];
@@ -514,7 +521,6 @@ function createQuotaService(options) {
 
   return {
     getSyncState,
-    listProviderTemplates,
     listOfficialProviderPresets: listPresetSummaries,
     listProviders,
     getProvider,

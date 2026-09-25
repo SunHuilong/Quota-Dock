@@ -120,16 +120,16 @@ function executePreload(pathname) {
   return { window, utools };
 }
 
-test("main preload exposes the v2 bridge and registers exactly seven MCP tools", async () => {
+test("main preload exposes the v2 bridge without templates and registers MCP tools", async () => {
   const { window, utools } = executePreload("/index.html");
   assert.equal(window.__quotaPreloadReady, true);
   assert.equal(window.__quotaPreloadError, null);
   assert.deepEqual([...utools.registeredTools.keys()], [...MCP_TOOL_NAMES]);
-  assert.equal(typeof window.quotaBridge.listProviderTemplates, "function");
+  assert.equal(typeof window.quotaBridge.listProviderTemplates, "undefined");
   assert.equal(typeof window.quotaBridge.syncFloatingWindow, "undefined");
-  const templates = window.quotaBridge.listProviderTemplates();
-  assert.equal(typeof templates.then, "function");
-  assert.equal((await templates).length, 3);
+  const presets = window.quotaBridge.listOfficialProviderPresets();
+  assert.equal(typeof presets.then, "function");
+  assert.equal((await presets).length, 12);
 });
 
 test("floating preload keeps its independent bridge but does not register MCP tools", () => {

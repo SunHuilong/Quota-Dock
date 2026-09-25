@@ -4,23 +4,17 @@ import { require } from "./helpers.mjs";
 
 const core = require("../../public/libs/quota-core.js");
 
-test("core normalizes URLs, modes, templates, and request configuration", () => {
+test("core normalizes URLs, modes, and request configuration", () => {
   assert.equal(core.normalizeBaseUrl("https://example.com///"), "https://example.com");
   assert.equal(core.normalizeProviderMode(undefined), "relay");
   assert.equal(core.normalizeProviderMode("official"), "official");
   assert.throws(() => core.normalizeProviderMode("standard"), /relay 或 official/);
   assert.throws(() => core.normalizeProviderMode("advanced"), /relay 或 official/);
-  assert.equal(core.normalizeTemplateId("not-a-template"), core.DEFAULT_TEMPLATE_ID);
-  assert.deepEqual(
-    core.getProviderTemplates().map((template) => template.id),
-    ["openai-usage", "rate-limits", "custom"]
-  );
 
   const normalized = core.normalizeProviderInput({
     name: "Relay",
     baseUrl: "https://relay.example.com/",
     apiKey: "secret",
-    templateId: "custom",
     requestPath: "v1/quota",
     requestMethod: "POST",
     authPlacement: "body",

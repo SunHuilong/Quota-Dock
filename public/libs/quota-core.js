@@ -7,10 +7,6 @@ const DEFAULT_REFRESH_MINUTES = 30;
 const MIN_REFRESH_MINUTES = 1;
 const MAX_REFRESH_MINUTES = 1440;
 const REQUEST_TIMEOUT_MS = 15000;
-const TEMPLATE_OPENAI_USAGE = "openai-usage";
-const TEMPLATE_RATE_LIMITS = "rate-limits";
-const TEMPLATE_CUSTOM = "custom";
-const DEFAULT_TEMPLATE_ID = TEMPLATE_OPENAI_USAGE;
 const REQUEST_METHOD_GET = "GET";
 const REQUEST_METHOD_POST = "POST";
 const AUTH_PLACEMENT_HEADER = "header";
@@ -341,71 +337,6 @@ function getDefaultAdvancedBodyText(authPlacement) {
     : "";
 }
 
-function createTemplate(template) {
-  return {
-    ...template,
-    jsonPaths: normalizeJsonPaths(template.jsonPaths)
-  };
-}
-
-function getProviderTemplates() {
-  return [
-    createTemplate({
-      id: TEMPLATE_OPENAI_USAGE,
-      name: "Sub2API - 订阅",
-      requestPath: BALANCE_ROUTE,
-      requestMethod: REQUEST_METHOD_GET,
-      authPlacement: AUTH_PLACEMENT_HEADER,
-      requestHeaders: getDefaultAdvancedHeadersText(AUTH_PLACEMENT_HEADER),
-      requestBody: "",
-      jsonPaths: {
-        used: "subscription.daily_usage_usd",
-        limit: "subscription.daily_limit_usd"
-      }
-    }),
-    createTemplate({
-      id: TEMPLATE_RATE_LIMITS,
-      name: "Sub2API - 刷新限额",
-      requestPath: BALANCE_ROUTE,
-      requestMethod: REQUEST_METHOD_GET,
-      authPlacement: AUTH_PLACEMENT_HEADER,
-      requestHeaders: getDefaultAdvancedHeadersText(AUTH_PLACEMENT_HEADER),
-      requestBody: "",
-      jsonPaths: {
-        balance: "rate_limits[0].remaining",
-        used: "rate_limits[0].used",
-        limit: "rate_limits[0].limit",
-        resetAt: "rate_limits[0].reset_at"
-      }
-    }),
-    createTemplate({
-      id: TEMPLATE_CUSTOM,
-      name: "专业",
-      requestPath: BALANCE_ROUTE,
-      requestMethod: REQUEST_METHOD_GET,
-      authPlacement: AUTH_PLACEMENT_HEADER,
-      requestHeaders: getDefaultAdvancedHeadersText(AUTH_PLACEMENT_HEADER),
-      requestBody: "",
-      jsonPaths: DEFAULT_JSON_PATHS
-    })
-  ];
-}
-
-function normalizeTemplateId(value) {
-  const templateId = String(value || "").trim();
-
-  if (templateId === TEMPLATE_OPENAI_USAGE || templateId === TEMPLATE_RATE_LIMITS || templateId === TEMPLATE_CUSTOM) {
-    return templateId;
-  }
-
-  return DEFAULT_TEMPLATE_ID;
-}
-
-function getProviderTemplate(templateId) {
-  const normalizedTemplateId = normalizeTemplateId(templateId);
-  return getProviderTemplates().find((template) => template.id === normalizedTemplateId) || getProviderTemplates()[0];
-}
-
 function normalizeBodyForJson(body) {
   return String(body || "").replace(/^\uFEFF/, "").trim();
 }
@@ -461,26 +392,21 @@ function normalizeProviderInput(input, options) {
   const requireJsonPaths = !options || options.requireJsonPaths !== false;
   const name = String(input && input.name ? input.name : "").trim();
   const apiKey = String(input && input.apiKey ? input.apiKey : "").trim();
-  const templateId = normalizeTemplateId(input && input.templateId);
-  const template = getProviderTemplate(templateId);
-  const requestMethod = normalizeRequestMethod((input && input.requestMethod) || template.requestMethod);
-  const authPlacement = normalizeAuthPlacement((input && input.authPlacement) || template.authPlacement);
-  const requestPath = normalizeRequestPath((input && input.requestPath) || template.requestPath);
+  const requestMethod = normalizeRequestMethod(input && input.requestMethod);
+  const authPlacement = normalizeAuthPlacement(input && input.authPlacement);
+  const requestPath = normalizeRequestPath((input && input.requestPath) || BALANCE_ROUTE);
   const requestHeaders = normalizeJsonTemplateText(
     input && input.requestHeaders,
-    template.requestHeaders || getDefaultAdvancedHeadersText(authPlacement),
+    getDefaultAdvancedHeadersText(authPlacement),
     "Headers",
     { requireObject: true }
   );
   const requestBody = normalizeJsonTemplateText(
     input && input.requestBody,
-    requestMethod === REQUEST_METHOD_POST ? template.requestBody || getDefaultAdvancedBodyText(authPlacement) : "",
+    requestMethod === REQUEST_METHOD_POST ? getDefaultAdvancedBodyText(authPlacement) : "",
     "Body"
   );
-  const jsonPaths = normalizeJsonPaths({
-    ...template.jsonPaths,
-    ...((input && input.jsonPaths) || {})
-  });
+  const jsonPaths = normalizeJsonPaths(input && input.jsonPaths);
   const manualLimit = normalizeManualLimit(input && input.manualLimit);
   const defaultUnit = normalizeDefaultUnit(input && input.defaultUnit);
   const priceMultiplier = normalizePriceMultiplier(input && input.priceMultiplier);
@@ -510,7 +436,6 @@ function normalizeProviderInput(input, options) {
     baseUrl: normalizeBaseUrl(input && input.baseUrl),
     apiKey,
     refreshIntervalMinutes: clampRefreshInterval(input && input.refreshIntervalMinutes),
-    templateId,
     requestPath,
     requestMethod,
     authPlacement,
@@ -852,10 +777,6 @@ module.exports = {
   MIN_REFRESH_MINUTES,
   MAX_REFRESH_MINUTES,
   REQUEST_TIMEOUT_MS,
-  TEMPLATE_OPENAI_USAGE,
-  TEMPLATE_RATE_LIMITS,
-  TEMPLATE_CUSTOM,
-  DEFAULT_TEMPLATE_ID,
   REQUEST_METHOD_GET,
   REQUEST_METHOD_POST,
   AUTH_PLACEMENT_HEADER,
@@ -863,9 +784,6 @@ module.exports = {
   PROVIDER_MODE_RELAY,
   PROVIDER_MODE_OFFICIAL,
   DEFAULT_JSON_PATHS,
-  getProviderTemplates,
-  getProviderTemplate,
-  normalizeTemplateId,
   normalizeBaseUrl,
   normalizeRequestMethod,
   normalizeAuthPlacement,

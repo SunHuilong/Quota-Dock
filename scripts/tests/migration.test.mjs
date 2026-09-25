@@ -40,7 +40,9 @@ test("v0 scalar documents migrate lazily to a v2 snapshot without mirror fields"
 
   assert.equal(decoded.schemaVersion, 2);
   assert.equal(decoded.mode, "relay");
-  assert.equal(decoded.templateId, "openai-usage");
+  assert.equal(decoded.templateId, "custom");
+  assert.equal(decoded.jsonPaths.used, "subscription.daily_usage_usd");
+  assert.equal(decoded.jsonPaths.limit, "subscription.daily_limit_usd");
   assert.equal(decoded.snapshot.meters[0].remaining, 66);
   assert.equal(decoded.snapshot.meters[0].unit, "CNY");
   assert.match(decoded.lastError, new RegExp(LEGACY_INVALID_MESSAGE));

@@ -3,6 +3,7 @@
 const {
   asArray,
   balanceMeter,
+  bearerHeaders,
   firstNumber,
   firstString,
   firstValue,
@@ -15,9 +16,6 @@ const {
 } = require("./official-provider-helpers.js");
 
 function parseDeepSeek(response) {
-  if (response && response.is_available === false) {
-    throw new Error("DeepSeek 账户当前不可用");
-  }
   const balances = asArray(response && response.balance_infos);
   if (!balances.length) {
     throw new Error("DeepSeek 响应缺少余额信息");
@@ -30,11 +28,17 @@ function parseDeepSeek(response) {
       requireNumber(item.total_balance, "DeepSeek 余额"),
       unit
     );
+  }).sort((left, right) => {
+    const priority = { CNY: 0, USD: 1 };
+    return (priority[left.unit] ?? 2) - (priority[right.unit] ?? 2) || left.unit.localeCompare(right.unit);
   });
   return { primaryMeterId: meters[0].id, meters };
 }
 
 function parseKimi(response, unit) {
+  if (response && (response.status === false || (response.code != null && Number(response.code) !== 0))) {
+    throw new Error("Kimi 余额查询未成功，请检查凭证与账户状态");
+  }
   return singleBalanceSnapshot(response, {
     paths: ["data.available_balance", "available_balance", "data.balance", "balance"],
     unit,
@@ -51,6 +55,9 @@ function parseStepFun(response) {
 }
 
 function parseSiliconFlow(response, unit) {
+  if (response && (response.status === false || (response.code != null && Number(response.code) !== 20000))) {
+    throw new Error("SiliconFlow 余额查询未成功，请检查凭证与账户状态");
+  }
   return singleBalanceSnapshot(response, {
     paths: ["data.totalBalance", "data.total_balance", "data.balance", "balance"],
     unit,
@@ -116,7 +123,7 @@ function parseOpenRouterKey(response) {
         used,
         limit,
         unit: "USD",
-        resetAt: normalizeResetAt(firstValue(data, ["reset_at", "limit_reset"])),
+        resetAt: normalizeResetAt(firstValue(data, ["reset_at"])),
         aggregate: false
       }
     ]
@@ -124,6 +131,9 @@ function parseOpenRouterKey(response) {
 }
 
 function parseAiHubMix(response) {
+  if (response && response.success === false) {
+    throw new Error("AIHubMix 余额查询未成功，请检查系统访问令牌");
+  }
   const remaining = requireNumber(
     firstValue(response, ["data.quota", "quota", "data.balance", "balance"]),
     "AIHubMix 余额"
@@ -139,6 +149,7 @@ const API_PRESETS = [
     id: "deepseek-api",
     name: "DeepSeek API",
     category: "api",
+    supportsCurrencyOverride: false,
     defaultUnit: "CNY",
     url: "https://api.deepseek.com/user/balance",
     parse: parseDeepSeek
@@ -168,14 +179,6 @@ const API_PRESETS = [
     parse: parseStepFun
   }),
   simplePreset({
-    id: "siliconflow-cn",
-    name: "硅基流动（国内）",
-    category: "api",
-    defaultUnit: "CNY",
-    url: "https://api.siliconflow.cn/v1/user/info",
-    parse: (response) => parseSiliconFlow(response, "CNY")
-  }),
-  simplePreset({
     id: "siliconflow-global",
     name: "SiliconFlow（国际）",
     category: "api",
@@ -198,6 +201,7 @@ const API_PRESETS = [
     category: "api",
     defaultUnit: "USD",
     url: "https://api.novita.ai/openapi/v1/billing/balance/detail",
+    headers: (key) => bearerHeaders(key, { "Content-Type": "application/json" }),
     parse: parseNovita
   }),
   simplePreset({
@@ -217,7 +221,7 @@ const API_PRESETS = [
     credentialPlaceholder: "fd...",
     credentialHelp: "请使用 fd 开头的 System Access Token，普通 API Key 无法查询账户额度",
     url: "https://aihubmix.com/api/user/self",
-    headers: rawAuthorizationHeaders,
+    headers: (key) => rawAuthorizationHeaders(key, { "Content-Type": "application/json" }),
     parse: parseAiHubMix
   })
 ];

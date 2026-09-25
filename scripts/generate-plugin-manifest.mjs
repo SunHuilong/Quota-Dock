@@ -12,7 +12,7 @@ const packageJson = JSON.parse(readFileSync(resolve(rootDir, "package.json"), "u
 const manifestPath = resolve(rootDir, "public/plugin.json");
 const providerId = { type: "string", minLength: 1, maxLength: 256 };
 const scope = { type: "string", enum: ["due", "all", "selected"] };
-const category = { type: "string", enum: ["api", "plan", "admin"] };
+const category = { type: "string", enum: ["api", "plan"] };
 
 const overviewOutput = withSchemaDefs(
   strictObject({
@@ -54,7 +54,7 @@ const platform = strictObject({
 const manifest = {
   pluginName: "Quota Dock - AI额度看板",
   description:
-    "Quota Dock 用于集中查询和监控 AI API 平台的账户余额与套餐额度。\n\n支持平台\nDeepSeek\nKimi\n阶跃星辰 StepFun\n硅基流动 SiliconFlow\n302.AI\nNovita AI\nOpenRouter\nMiniMax Token Plan\n智谱 GLM Coding Plan\nZ.AI Coding Plan\nxAI / Grok\nOpenAI Organization\nAnthropic Organization\nAIHubMix\n\n支持查询\n账户余额\n总额度与已用额度\nCoding Plan 套餐额度\n额度重置时间\n多货币余额汇总\n\n主要功能\n集中管理官方平台与中转站\n支持自定义 Base URL、API Key、请求参数和 JSON 字段映射\n自动刷新余额与额度\n桌面浮窗实时监控\n通过 uTools MCP 向 AI Agent 提供安全的额度查询、健康检查和浮窗控制能力",
+    "Quota Dock 用于集中查询和监控 AI API 平台的账户余额与套餐额度。\n\n支持平台\nDeepSeek\nKimi\n阶跃星辰 StepFun\nSiliconFlow（国际）\n302.AI\nNovita AI\nOpenRouter\nMiniMax Token Plan\n智谱 GLM Coding Plan\nZ.AI Coding Plan\nAIHubMix\n\n支持查询\n账户余额\n总额度与已用额度\nCoding Plan 套餐额度\n额度重置时间\n多货币余额汇总\n\n主要功能\n集中管理官方平台与中转站\n支持自定义 Base URL、API Key、请求参数和 JSON 字段映射\n自动刷新余额与额度\n桌面浮窗实时监控\n通过 uTools MCP 向 AI Agent 提供安全的额度查询、健康检查和浮窗控制能力",
   author: "Codex",
   homepage: "",
   version: packageJson.version,
@@ -118,7 +118,7 @@ const manifest = {
       inputSchema: strictObject({ category }, []),
       outputSchema: strictObject({
         generatedAt: { type: "string" },
-        category: { ...nullableString, enum: [null, "api", "plan", "admin"] },
+        category: { ...nullableString, enum: [null, "api", "plan"] },
         platformCount: nonNegativeInteger,
         platforms: { type: "array", items: platform }
       })

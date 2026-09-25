@@ -18,7 +18,6 @@ import type { QuotaMeter, QuotaProvider } from "../../shared/types";
 
 const props = defineProps<{
   provider: QuotaProvider;
-  templateName: string;
   refreshing: boolean;
   updatingFloatingVisibility: boolean;
   column: number;
@@ -65,7 +64,7 @@ defineExpose({ rootElement });
         <div class="provider-title-row">
           <h3>{{ provider.name }}</h3>
           <span class="template-pill">
-            {{ provider.mode === "official" ? provider.officialPresetName || "预设不可用" : templateName }}
+            {{ provider.mode === "official" ? provider.officialPresetName || "预设不可用" : "专业模式" }}
           </span>
           <span class="status-pill provider-title-status" :class="`tone-${providerStatus(provider).tone}`">
             <CheckCircle2 v-if="providerStatus(provider).tone === 'ok'" :size="13" />
@@ -74,9 +73,9 @@ defineExpose({ rootElement });
             {{ providerStatus(provider).text }}
           </span>
         </div>
-        <p v-if="provider.lastError" class="provider-error">
+        <p v-if="provider.officialPresetUnavailableReason || provider.lastError" class="provider-error">
           <AlertTriangle :size="14" />
-          {{ provider.lastError }}
+          {{ provider.officialPresetUnavailableReason || provider.lastError }}
         </p>
         <div v-if="quotaProgress(provider) !== null" class="quota-progress" aria-label="额度使用进度">
           <div class="quota-progress-text">
@@ -126,7 +125,7 @@ defineExpose({ rootElement });
               type="button"
               title="刷新额度"
               aria-label="刷新额度"
-              :disabled="refreshing"
+              :disabled="refreshing || !provider.officialPresetAvailable"
               @click="$emit('refresh')"
             >
               <RefreshCw :size="13" :class="{ spinning: refreshing }" />
@@ -148,7 +147,7 @@ defineExpose({ rootElement });
             <span>浮窗</span>
             <span class="provider-floating-switch" aria-hidden="true"></span>
           </button>
-          <button class="icon-button" type="button" title="编辑" aria-label="编辑" @click="$emit('edit')">
+          <button class="icon-button" type="button" title="编辑" aria-label="编辑" :disabled="!provider.officialPresetAvailable" @click="$emit('edit')">
             <Pencil :size="15" />
           </button>
           <button class="icon-button danger" type="button" title="删除" aria-label="删除" @click="$emit('delete')">

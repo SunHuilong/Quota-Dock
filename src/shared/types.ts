@@ -1,10 +1,9 @@
 export type ProviderMode = "relay" | "official";
-export type TemplateId = "openai-usage" | "rate-limits" | "custom";
 export type RequestMethod = "GET" | "POST";
 export type AuthPlacement = "header" | "body";
 export type JsonPathKey = "balance" | "used" | "limit" | "resetAt" | "unit";
 export type QuotaMeterKind = "balance" | "quota" | "spend";
-export type OfficialProviderCategory = "api" | "plan" | "admin";
+export type OfficialProviderCategory = "api" | "plan";
 export type ProviderStatus = "ok" | "error" | "unconfigured" | "unavailable" | "pending";
 
 export interface JsonPathMap {
@@ -46,17 +45,6 @@ export interface OfficialProviderPresetSummary {
   supportsCurrencyOverride: boolean;
 }
 
-export interface ProviderTemplate {
-  id: TemplateId;
-  name: string;
-  requestPath: string;
-  requestMethod: RequestMethod;
-  authPlacement: AuthPlacement;
-  requestHeaders: string;
-  requestBody: string;
-  jsonPaths: JsonPathMap;
-}
-
 export interface QuotaProvider {
   id: string;
   mode: ProviderMode;
@@ -64,8 +52,8 @@ export interface QuotaProvider {
   officialPresetId: string | null;
   officialPresetName: string | null;
   officialPresetAvailable: boolean;
+  officialPresetUnavailableReason: string | null;
   baseUrl: string;
-  templateId: TemplateId;
   requestPath: string;
   requestMethod: RequestMethod;
   authPlacement: AuthPlacement;
@@ -99,7 +87,6 @@ interface ProviderInputBase {
 export interface RelayProviderInput extends ProviderInputBase {
   mode: "relay";
   baseUrl: string;
-  templateId: TemplateId;
   requestPath: string;
   requestMethod: RequestMethod;
   authPlacement: AuthPlacement;
@@ -125,7 +112,6 @@ export interface SyncState {
 
 export interface QuotaBridge {
   getSyncState(): Promise<SyncState>;
-  listProviderTemplates(): Promise<ProviderTemplate[]>;
   listOfficialProviderPresets(): Promise<OfficialProviderPresetSummary[]>;
   listProviders(): Promise<QuotaProvider[]>;
   saveProvider(input: ProviderInput): Promise<QuotaProvider>;

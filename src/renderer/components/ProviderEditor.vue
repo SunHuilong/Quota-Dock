@@ -29,13 +29,11 @@ import type {
   OfficialProviderPresetSummary,
   ProviderInput,
   ProviderMode,
-  ProviderTemplate,
   QuotaMeter,
   QuotaProvider,
   QuotaSnapshot,
   RelayProviderInput,
-  RequestMethod,
-  TemplateId
+  RequestMethod
 } from "../../shared/types";
 
 interface JsonLeaf {
@@ -45,7 +43,6 @@ interface JsonLeaf {
 }
 
 const props = defineProps<{
-  providerTemplates: ProviderTemplate[];
   officialPresets: OfficialProviderPresetSummary[];
 }>();
 
@@ -80,7 +77,6 @@ const isOpen = ref(false);
 const saving = ref(false);
 const showApiKey = ref(false);
 const errorMessage = ref("");
-const isTemplateConfigOpen = ref(false);
 const isOptionalSettingsOpen = ref(false);
 const isJsonPreviewOpen = ref(false);
 const testingRequest = ref(false);
@@ -100,7 +96,6 @@ const form = reactive({
   officialPresetId: "",
   baseUrl: "",
   apiKey: "",
-  templateId: "openai-usage" as TemplateId,
   requestPath: DEFAULT_REQUEST_PATH,
   requestMethod: "GET" as RequestMethod,
   authPlacement: "header" as AuthPlacement,
@@ -132,34 +127,11 @@ const testJsonText = computed(() =>
   testResponse.value === null ? "" : JSON.stringify(testResponse.value, null, 2)
 );
 
-function getTemplate(templateId: TemplateId) {
-  return props.providerTemplates.find((template) => template.id === templateId) || props.providerTemplates[0] || null;
-}
-
 function resetTestResult() {
   testResponse.value = null;
   testSnapshot.value = null;
   testMessage.value = "";
   selectedJsonLeaf.value = null;
-}
-
-function applyTemplatePreset(templateId: TemplateId) {
-  const template = getTemplate(templateId);
-  if (!template) {
-    return;
-  }
-  form.templateId = template.id;
-  form.requestPath = template.requestPath;
-  form.requestMethod = template.requestMethod;
-  form.authPlacement = template.authPlacement;
-  form.requestHeaders = template.requestHeaders;
-  form.requestBody = template.requestBody;
-  Object.assign(form.jsonPaths, createEmptyJsonPaths(), template.jsonPaths);
-  form.manualLimit = "";
-  form.defaultUnit = DEFAULT_UNIT;
-  form.priceMultiplier = 1;
-  isTemplateConfigOpen.value = template.id === "custom";
-  resetTestResult();
 }
 
 function defaultHeadersForAuth(authPlacement: AuthPlacement) {
@@ -179,7 +151,14 @@ function resetForm(mode: ProviderMode = "relay") {
   form.officialPresetId = mode === "official" ? props.officialPresets[0]?.id || "" : "";
   form.baseUrl = "";
   form.apiKey = "";
-  applyTemplatePreset("openai-usage");
+  form.requestPath = DEFAULT_REQUEST_PATH;
+  form.requestMethod = "GET";
+  form.authPlacement = "header";
+  form.requestHeaders = DEFAULT_HEADER_HEADERS;
+  form.requestBody = "";
+  Object.assign(form.jsonPaths, createEmptyJsonPaths());
+  form.defaultUnit = DEFAULT_UNIT;
+  form.priceMultiplier = 1;
   form.manualLimit = "";
   form.currencyOverride = "";
   form.refreshIntervalMinutes = 30;
@@ -208,6 +187,7 @@ function close() {
 }
 
 function edit(provider: QuotaProvider) {
+  if (!provider.officialPresetAvailable) return;
   isJsonPreviewOpen.value = false;
   form.id = provider.id;
   form.mode = provider.mode;
@@ -215,19 +195,17 @@ function edit(provider: QuotaProvider) {
   form.officialPresetId = provider.officialPresetId || "";
   form.baseUrl = provider.baseUrl;
   form.apiKey = "";
-  form.templateId = provider.templateId || "openai-usage";
   form.requestPath = provider.requestPath || DEFAULT_REQUEST_PATH;
   form.requestMethod = provider.requestMethod || "GET";
   form.authPlacement = provider.authPlacement || "header";
   form.requestHeaders = provider.requestHeaders || defaultHeadersForAuth(form.authPlacement);
-  form.requestBody = provider.requestBody || defaultBodyForAuth(form.authPlacement);
+  form.requestBody = provider.requestBody;
   Object.assign(form.jsonPaths, createEmptyJsonPaths(), provider.jsonPaths || {});
   form.manualLimit = provider.manualLimit ?? "";
   form.currencyOverride = provider.currencyOverride || "";
   form.defaultUnit = provider.defaultUnit || DEFAULT_UNIT;
   form.priceMultiplier = provider.priceMultiplier ?? 1;
   form.refreshIntervalMinutes = provider.refreshIntervalMinutes;
-  isTemplateConfigOpen.value = form.templateId === "custom";
   showApiKey.value = false;
   errorMessage.value = "";
   resetTestResult();
@@ -295,7 +273,6 @@ function buildProviderInput(): ProviderInput {
     ...common,
     mode: "relay",
     baseUrl: form.baseUrl,
-    templateId: form.templateId,
     requestPath: form.requestPath,
     requestMethod: form.requestMethod,
     authPlacement: form.authPlacement,
@@ -514,15 +491,6 @@ defineExpose({ openCreate, edit, closeIfEditing });
               </label>
             </div>
 
-            <div v-if="form.mode === 'relay'" class="field">
-              <span>模板</span>
-              <select v-model="form.templateId" @change="applyTemplatePreset(form.templateId)">
-                <option v-for="template in providerTemplates" :key="template.id" :value="template.id">
-                  {{ template.name }}
-                </option>
-              </select>
-            </div>
-
             <label v-if="form.mode === 'relay'" class="field">
               <span>Base URL</span>
               <input v-model.trim="form.baseUrl" autocomplete="off" placeholder="https://api.example.com" required />
@@ -613,19 +581,8 @@ defineExpose({ openCreate, edit, closeIfEditing });
               </div>
             </section>
 
-            <section v-if="form.mode === 'relay'" class="template-config" :class="{ collapsed: !isTemplateConfigOpen }">
-              <button
-                class="template-config-toggle"
-                type="button"
-                :aria-expanded="isTemplateConfigOpen"
-                title="展开或收起路由与响应配置"
-                @click="isTemplateConfigOpen = !isTemplateConfigOpen"
-              >
-                <span>路由与响应配置</span>
-                <ChevronDown v-if="isTemplateConfigOpen" :size="17" />
-                <ChevronRight v-else :size="17" />
-              </button>
-              <div v-if="isTemplateConfigOpen" class="template-config-body">
+            <section v-if="form.mode === 'relay'" class="template-config" aria-label="路由与响应配置">
+              <div class="template-config-body">
                 <label class="field">
                   <span>Path</span>
                   <input v-model.trim="form.requestPath" autocomplete="off" placeholder="/v1/usage" required />

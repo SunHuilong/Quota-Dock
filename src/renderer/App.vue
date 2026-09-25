@@ -17,10 +17,8 @@ import { formatDateTime, formatQuotaValue, sumBalancesByUnit } from "../shared/f
 import { useGlassPointer } from "../shared/glass-pointer";
 import type {
   OfficialProviderPresetSummary,
-  ProviderTemplate,
   QuotaProvider,
-  SyncState,
-  TemplateId
+  SyncState
 } from "../shared/types";
 import ProviderCard from "./components/ProviderCard.vue";
 import ProviderEditor from "./components/ProviderEditor.vue";
@@ -35,7 +33,6 @@ interface ProviderEditorHandle {
 const bridge = getQuotaBridge();
 const logoUrl = new URL("./logo.png", window.location.href).href;
 const providers = ref<QuotaProvider[]>([]);
-const providerTemplates = ref<ProviderTemplate[]>([]);
 const officialPresets = ref<OfficialProviderPresetSummary[]>([]);
 const syncState = ref<SyncState | null>(null);
 const loading = ref(true);
@@ -76,16 +73,13 @@ function setError(error: unknown, fallback: string) {
   errorMessage.value = error instanceof Error ? error.message : fallback;
 }
 
-function getTemplateName(templateId: TemplateId) {
-  return providerTemplates.value.find((template) => template.id === templateId)?.name || "专业";
-}
-
 function openCreateModal() {
   errorMessage.value = "";
   providerEditor.value?.openCreate();
 }
 
 function editProvider(provider: QuotaProvider) {
+  if (!provider.officialPresetAvailable) return;
   errorMessage.value = "";
   providerEditor.value?.edit(provider);
 }
@@ -160,13 +154,11 @@ async function bootstrap() {
   loading.value = true;
   errorMessage.value = "";
   try {
-    const [, templates, presets, providerList] = await Promise.all([
+    const [, presets, providerList] = await Promise.all([
       loadSyncState(),
-      bridge.listProviderTemplates(),
       bridge.listOfficialProviderPresets(),
       bridge.listProviders()
     ]);
-    providerTemplates.value = templates;
     officialPresets.value = presets;
     providers.value = providerList;
     await refreshDueSilently();
@@ -178,6 +170,7 @@ async function bootstrap() {
 }
 
 async function refreshProvider(provider: QuotaProvider) {
+  if (!provider.officialPresetAvailable) return;
   setRefreshing(provider.id, true);
   errorMessage.value = "";
   try {
@@ -438,7 +431,6 @@ onBeforeUnmount(() => {
           :key="provider.id"
           :ref="(element) => setProviderCardElement(provider.id, element)"
           :provider="provider"
-          :template-name="getTemplateName(provider.templateId)"
           :refreshing="isRefreshing(provider.id)"
           :updating-floating-visibility="isUpdatingFloatingVisibility(provider.id)"
           :column="(index % 2) + 1"
@@ -453,7 +445,6 @@ onBeforeUnmount(() => {
 
     <ProviderEditor
       ref="providerEditor"
-      :provider-templates="providerTemplates"
       :official-presets="officialPresets"
       @saved="handleProviderSaved"
     />

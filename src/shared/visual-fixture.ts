@@ -1,7 +1,6 @@
 import type {
   OfficialProviderPresetSummary,
   ProviderInput,
-  ProviderTemplate,
   QuotaBridge,
   QuotaMeter,
   QuotaProvider,
@@ -30,16 +29,16 @@ const PRESETS: OfficialProviderPresetSummary[] = [
     credentialHelp: "使用 DeepSeek 平台创建的 API Key。",
     defaultUnit: "CNY",
     supportsManualLimit: true,
-    supportsCurrencyOverride: true
+    supportsCurrencyOverride: false
   },
   {
-    id: "openrouter-credits",
-    name: "OpenRouter Credits",
+    id: "openrouter-key",
+    name: "OpenRouter Key",
     category: "api",
     categoryLabel: "官方 API",
-    credentialLabel: "Management Key",
+    credentialLabel: "API Key",
     credentialPlaceholder: "sk-or-...",
-    credentialHelp: "必须使用 OpenRouter Management Key，普通 API Key 无法查询账户 Credits。",
+    credentialHelp: "使用 OpenRouter API Key 查询当前 Key 的额度。",
     defaultUnit: "USD",
     supportsManualLimit: false,
     supportsCurrencyOverride: false
@@ -55,63 +54,6 @@ const PRESETS: OfficialProviderPresetSummary[] = [
     defaultUnit: "Tokens",
     supportsManualLimit: false,
     supportsCurrencyOverride: false
-  },
-  {
-    id: "openai-organization",
-    name: "OpenAI Organization",
-    category: "admin",
-    categoryLabel: "组织管理",
-    credentialLabel: "Admin API Key",
-    credentialPlaceholder: "sk-admin-...",
-    credentialHelp: "需要组织管理员权限。",
-    defaultUnit: "USD",
-    supportsManualLimit: true,
-    supportsCurrencyOverride: false
-  }
-];
-
-const TEMPLATES: ProviderTemplate[] = [
-  {
-    id: "openai-usage",
-    name: "Sub2API - 订阅",
-    requestPath: "/v1/usage",
-    requestMethod: "GET",
-    authPlacement: "header",
-    requestHeaders: '{"Authorization":"Bearer {{token}}","Accept":"application/json"}',
-    requestBody: "",
-    jsonPaths: {
-      balance: "",
-      used: "subscription.daily_usage_usd",
-      limit: "subscription.daily_limit_usd",
-      resetAt: "",
-      unit: ""
-    }
-  },
-  {
-    id: "rate-limits",
-    name: "Sub2API - 刷新限额",
-    requestPath: "/v1/usage",
-    requestMethod: "GET",
-    authPlacement: "header",
-    requestHeaders: '{"Authorization":"Bearer {{token}}","Accept":"application/json"}',
-    requestBody: "",
-    jsonPaths: {
-      balance: "rate_limits[0].remaining",
-      used: "rate_limits[0].used",
-      limit: "rate_limits[0].limit",
-      resetAt: "rate_limits[0].reset_at",
-      unit: ""
-    }
-  },
-  {
-    id: "custom",
-    name: "专业",
-    requestPath: "/v1/usage",
-    requestMethod: "GET",
-    authPlacement: "header",
-    requestHeaders: '{"Authorization":"Bearer {{token}}","Accept":"application/json"}',
-    requestBody: "",
-    jsonPaths: { balance: "", used: "", limit: "", resetAt: "", unit: "" }
   }
 ];
 
@@ -153,7 +95,7 @@ function provider(overrides: Partial<QuotaProvider> & Pick<QuotaProvider, "id" |
     officialPresetName: "DeepSeek API",
     officialPresetAvailable: true,
     baseUrl: "",
-    templateId: "openai-usage",
+    officialPresetUnavailableReason: null,
     requestPath: "",
     requestMethod: "GET",
     authPlacement: "header",
@@ -215,7 +157,6 @@ function createProviders(): QuotaProvider[] {
       officialPresetId: null,
       officialPresetName: null,
       baseUrl: "https://gateway.example.com",
-      templateId: "custom",
       requestPath: "/v1/usage",
       requestHeaders: '{"Authorization":"Bearer {{token}}"}',
       jsonPaths: { balance: "data.balance", used: "", limit: "", resetAt: "", unit: "data.unit" },
@@ -229,11 +170,24 @@ function createProviders(): QuotaProvider[] {
     provider({
       id: "pending",
       name: "OpenRouter 备用账户",
-      officialPresetId: "openrouter-credits",
-      officialPresetName: "OpenRouter Credits",
+      officialPresetId: "openrouter-key",
+      officialPresetName: "OpenRouter Key",
       snapshot: null,
       lastCheckedAt: null,
       status: "pending"
+    }),
+    provider({
+      id: "retired-billing",
+      name: "历史账单",
+      officialPresetId: "openai-organization",
+      officialPresetName: "OpenAI Organization",
+      officialPresetAvailable: false,
+      officialPresetUnavailableReason: "该账单查询已移除，仅展示历史数据",
+      status: "unavailable",
+      snapshot: {
+        primaryMeterId: "cost",
+        meters: [meter("cost", "本月已用", null, 15, null, "USD", "spend")]
+      }
     })
   ];
 }
@@ -254,7 +208,6 @@ function inputToProvider(input: ProviderInput, existing?: QuotaProvider): QuotaP
     officialPresetName: input.mode === "official" ? preset?.name || null : null,
     officialPresetAvailable: input.mode !== "official" || Boolean(preset),
     baseUrl: input.mode === "relay" ? input.baseUrl : "",
-    templateId: input.mode === "relay" ? input.templateId : "openai-usage",
     requestPath: input.mode === "relay" ? input.requestPath : "",
     requestMethod: input.mode === "relay" ? input.requestMethod : "GET",
     authPlacement: input.mode === "relay" ? input.authPlacement : "header",
@@ -335,9 +288,6 @@ export function installVisualFixture(rawScenario: string | null) {
     async listOfficialProviderPresets() {
       return clone(PRESETS);
     },
-    async listProviderTemplates() {
-      return clone(TEMPLATES);
-    },
     async listProviders() {
       if (scenario === "loading") {
         return waitForever<QuotaProvider[]>();
@@ -395,6 +345,9 @@ export function installVisualFixture(rawScenario: string | null) {
       const current = providers.find((item) => item.id === id);
       if (!current) {
         throw new Error("站点不存在");
+      }
+      if (!current.officialPresetAvailable) {
+        return clone(current);
       }
       current.lastCheckedAt = CHECKED_AT;
       current.lastError = "";

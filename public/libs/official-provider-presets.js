@@ -2,7 +2,6 @@
 
 const { API_PRESETS } = require("./official-provider-api-presets.js");
 const { PLAN_PRESETS } = require("./official-provider-plan-presets.js");
-const { ADMIN_PRESETS } = require("./official-provider-admin-presets.js");
 const {
   clampRefreshInterval,
   normalizeCurrencyOverride,
@@ -15,7 +14,6 @@ const PRESET_ORDER = [
   "kimi-api-cn",
   "kimi-api-global",
   "stepfun-api",
-  "siliconflow-cn",
   "siliconflow-global",
   "302ai",
   "novita-ai",
@@ -23,21 +21,32 @@ const PRESET_ORDER = [
   "minimax-token-plan",
   "glm-coding-plan-cn",
   "zai-coding-plan",
-  "xai-billing",
-  "openai-organization",
-  "anthropic-organization",
-  "openrouter-credits",
   "aihubmix"
 ];
 const presetsById = new Map(
-  [...API_PRESETS, ...PLAN_PRESETS, ...ADMIN_PRESETS].map((preset) => [preset.id, preset])
+  [...API_PRESETS, ...PLAN_PRESETS].map((preset) => [preset.id, preset])
 );
 const PRESETS = PRESET_ORDER.map((id) => presetsById.get(id)).filter(Boolean);
 const CATEGORY_LABELS = {
   api: "按量 API",
-  plan: "Coding / Token Plan",
-  admin: "管理与账单"
+  plan: "Coding / Token Plan"
 };
+
+// Names and explanations only: retired presets must never retain executable queries.
+const RETIRED_PRESETS = new Map([
+  ["xai-billing", { name: "xAI / Grok 账单", reason: "该账单查询已移除，仅展示历史数据" }],
+  ["openai-organization", { name: "OpenAI Organization", reason: "该账单查询已移除，仅展示历史数据" }],
+  ["anthropic-organization", { name: "Anthropic Organization", reason: "该账单查询已移除，仅展示历史数据" }],
+  ["openrouter-credits", { name: "OpenRouter Account Credits", reason: "该账单查询已移除，仅展示历史数据" }],
+  ["siliconflow-cn", {
+    name: "硅基流动（国内）",
+    reason: "国内余额接口已于 2026-08-14 停服，暂停查询，仅展示历史数据"
+  }]
+]);
+
+function getRetiredOfficialProvider(id) {
+  return RETIRED_PRESETS.get(String(id || "").trim()) || null;
+}
 
 function getOfficialProviderPreset(id) {
   return presetsById.get(String(id || "").trim()) || null;
@@ -54,7 +63,7 @@ function getOfficialProviderPresetSummary(preset) {
     credentialHelp: preset.credentialHelp || "",
     defaultUnit: preset.defaultUnit || "USD",
     supportsManualLimit: preset.supportsManualLimit !== false,
-    supportsCurrencyOverride: preset.category !== "plan"
+    supportsCurrencyOverride: preset.category !== "plan" && preset.supportsCurrencyOverride !== false
   };
 }
 
@@ -79,7 +88,8 @@ function normalizeOfficialProviderInput(input, options) {
     name: String(source.name || "").trim() || preset.name,
     apiKey,
     manualLimit: preset.supportsManualLimit === false ? null : normalizeManualLimit(source.manualLimit),
-    currencyOverride: preset.category === "plan" ? "" : normalizeCurrencyOverride(source.currencyOverride),
+    currencyOverride: getOfficialProviderPresetSummary(preset).supportsCurrencyOverride
+      ? normalizeCurrencyOverride(source.currencyOverride) : "",
     refreshIntervalMinutes: clampRefreshInterval(source.refreshIntervalMinutes)
   };
 }
@@ -88,7 +98,8 @@ function finalizePresetSnapshot(preset, snapshot, settings) {
   return normalizeQuotaSnapshot(snapshot, {
     defaultUnit: preset.defaultUnit || "USD",
     manualLimit: preset.supportsManualLimit === false ? null : settings && settings.manualLimit,
-    currencyOverride: preset.category === "plan" ? "" : settings && settings.currencyOverride
+    currencyOverride: getOfficialProviderPresetSummary(preset).supportsCurrencyOverride
+      ? settings && settings.currencyOverride : ""
   });
 }
 
@@ -119,6 +130,7 @@ async function executeOfficialProvider(presetId, apiKey, requestJson, settings) 
 module.exports = {
   listOfficialProviderPresets,
   getOfficialProviderPreset,
+  getRetiredOfficialProvider,
   getOfficialProviderPresetSummary,
   normalizeOfficialProviderInput,
   parseOfficialProviderResponse,

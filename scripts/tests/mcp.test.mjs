@@ -146,7 +146,7 @@ test("all seven real handler results validate against generated schemas with Ajv
           credentialHelp: "",
           defaultUnit: "CNY",
           supportsManualLimit: true,
-          supportsCurrencyOverride: true
+          supportsCurrencyOverride: false
         }
       ];
     },

@@ -16,7 +16,7 @@ Quota Dock 面向同时使用多个 AI API、Coding Plan 或中转站的用户�
 
 - 集中管理官方 AI 平台、中转站和自定义额度接口
 - 按币种或单位汇总余额，展示站点状态、额度进度和重置时间
-- 支持一个站点返回多项额度，例如余额、套餐配额和月度支出
+- 支持一个站点返回多项额度，例如多币种余额和套餐配额
 - 内置官方平台预设，只需填写对应凭证即可查询
 - 提供专业模式，可自定义请求地址、鉴权方式和 JSON 字段映射
 - 支持定时刷新、单站点刷新和全部刷新
@@ -31,11 +31,10 @@ Quota Dock 面向同时使用多个 AI API、Coding Plan 或中转站的用户�
 
 | 平台 | 默认单位 |
 | --- | --- |
-| DeepSeek API | CNY |
+| DeepSeek API | CNY / USD（固定顺序） |
 | Kimi API（国内） | CNY |
 | Kimi API（国际） | USD |
 | 阶跃星辰 StepFun API | CNY |
-| 硅基流动（国内） | CNY |
 | SiliconFlow（国际） | USD |
 | 302.AI | USD |
 | Novita AI | USD |
@@ -46,20 +45,13 @@ Quota Dock 面向同时使用多个 AI API、Coding Plan 或中转站的用户�
 
 | 平台 | 默认单位 |
 | --- | --- |
-| MiniMax Token Plan | Tokens |
+| MiniMax Token Plan | 次 |
 | 智谱 GLM Coding Plan（国内） | 次 |
 | Z.AI Coding Plan（国际） | 次 |
 
-### 管理与账单
+已移除 xAI / Grok 账单、OpenAI Organization、Anthropic Organization 和 OpenRouter Account Credits 查询。硅基流动国内 `/user/info` 已停服，国内余额查询暂停；国际版仍保留。
 
-| 平台 | 所需凭证 |
-| --- | --- |
-| xAI / Grok 账单 | 具有 Team 账单读取权限的 Management Key |
-| OpenAI Organization | Admin API Key |
-| Anthropic Organization | Admin API Key |
-| OpenRouter Account Credits | API Key |
-
-> 平台接口和权限要求可能发生变化。普通项目 Key 无法替代 OpenAI、Anthropic 等平台要求的管理凭证，请按添加站点时的提示配置最小必要权限。
+已有停用站点会保留配置、凭证和历史快照，显示不可用原因，不再发起查询，也不计入余额汇总。仍可删除站点或切换浮窗展示。接口核对依据见 [平台接口审计](docs/provider-api-audit.md)。
 
 ## 快速开始
 
@@ -93,11 +85,9 @@ npm run build
 
 ## 专业模式
 
-专业模式适用于中转站以及其他返回 JSON 的额度接口，内置以下模板：
+专业模式适用于中转站以及其他返回 JSON 的额度接口，直接配置请求与响应字段，不再提供模板选择。新旧站点统一显示“专业模式”标签，站点名称保持不变。
 
-- `Sub2API - 订阅`
-- `Sub2API - 刷新限额`
-- `专业`（完全自定义）
+新建配置默认为 `GET /v1/usage`、Bearer Header 鉴权、USD、价格倍率 1、30 分钟刷新；JSON 字段映射由用户填写。旧模板的配置会在读取时补齐并保留，后续写入时保存为独立的专业配置。
 
 可配置内容包括：
 
@@ -144,7 +134,7 @@ MCP 查询结果经过脱敏，不包含 API Key、请求 URL、请求配置或�
 | --- | --- |
 | `npm run manifest:generate` | 根据 `package.json` 版本和共享 Schema 片段生成 `public/plugin.json` |
 | `npm run manifest:check` | 检查插件清单是否与生成器、共享 Schema 及项目版本一致 |
-| `npm run test` | 使用 Node 内置测试运行器执行 core、migration、store、presets、MCP、preload、theme 七组测试 |
+| `npm run test` | 使用 Node 内置测试运行器执行领域逻辑、迁移、接口适配、MCP、运行时与界面回归测试 |
 | `npm run build` | 执行 TypeScript 类型检查并构建主面板与浮窗 |
 | `npm run verify` | 校验 Manifest，运行全部测试，并完成 TypeScript 检查与生产构建 |
 
@@ -166,11 +156,11 @@ MCP 查询结果经过脱敏，不包含 API Key、请求 URL、请求配置或�
 Quota-Dock/
 ├─ public/
 │  ├─ libs/
-│  │  ├─ quota-core.js      # 额度模型、模板、解析与领域投影
+│  │  ├─ quota-core.js      # 额度模型、请求配置、解析与领域投影
 │  │  ├─ provider-document.js # v0/v1 解码与 v2 文档编码
 │  │  ├─ provider-store.js  # 数据库访问、删除标记与 revision 重试
 │  │  ├─ quota-service.js   # 额度刷新、凭证和数据变更编排
-│  │  ├─ official-provider-*.js # 按 api、plan、admin 分类的平台预设
+│  │  ├─ official-provider-*.js # 按 api、plan 分类的平台预设
 │  │  └─ *-controller.js / *-handlers.js # HTTP、浮窗和 MCP 边界
 │  ├─ plugin.json           # 由脚本生成的 uTools 清单及 MCP Schema
 │  └─ preload.js            # 只负责组装服务并暴露桥接
@@ -178,7 +168,7 @@ Quota-Dock/
 ├─ scripts/
 │  ├─ generate-plugin-manifest.mjs # Manifest 生成与过期检查
 │  ├─ mcp-schema-fragments.mjs     # MCP 共享 Schema 片段
-│  └─ tests/                # 七组 Node 测试与本地模拟工具
+│  └─ tests/                # Node 测试与本地模拟工具
 ├─ src/
 │  ├─ floating/             # 桌面浮窗入口
 │  ├─ renderer/             # 主看板编排与站点卡片、编辑器等组件

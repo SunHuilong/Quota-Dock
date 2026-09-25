@@ -215,6 +215,9 @@ function miniMaxServiceMeters(response) {
 }
 
 function parseMiniMaxPlan(response) {
+  if (response?.base_resp?.status_code != null && Number(response.base_resp.status_code) !== 0) {
+    throw new Error("MiniMax 套餐查询未成功，请检查凭证与套餐状态");
+  }
   const meters = miniMaxModelMeters(response);
   if (!meters.length) {
     meters.push(...miniMaxServiceMeters(response));
@@ -254,7 +257,7 @@ function collectUsageItems(response) {
 
 function glmQuotaMeter(item, index) {
   const type = firstString(item, ["type", "quota_type", "quotaType"], "").toUpperCase();
-  const unitCode = firstString(item, ["unit"], "");
+  const unitCode = firstString(item, ["unit"], type === "TOKENS_LIMIT" ? "3" : type === "TIME_LIMIT" ? "5" : "");
   const resetAt = normalizeResetAt(
     firstValue(item, ["reset_at", "resetAt", "end_time", "endTime", "next_reset_time", "nextResetTime"])
   );
@@ -305,29 +308,39 @@ function glmQuotaMeter(item, index) {
 
 function parseGlmPlan(responses) {
   const quotaResponse = responses && responses.quota ? responses.quota : responses;
+  if (quotaResponse?.success === false) {
+    throw new Error("Coding Plan 额度查询未成功，请检查凭证与套餐状态");
+  }
   const meters = findQuotaItems(quotaResponse)
     .map(glmQuotaMeter)
     .filter(Boolean);
-  const usageSources = [
-    { response: responses && responses.models, prefix: "model", unit: "Tokens" },
-    { response: responses && responses.tools, prefix: "tool", unit: "次" }
-  ];
-  for (const source of usageSources) {
-    collectUsageItems(source.response).forEach((item, index) => {
-      const meter = quotaItemMeter(item, index, source.prefix, source.unit);
-      if (meter && !meters.some((existing) => existing.id === meter.id)) {
-        meters.push(meter);
-      }
-    });
-  }
   if (!meters.length) {
-    const single = quotaItemMeter((quotaResponse && quotaResponse.data) || quotaResponse, 0, "quota", "次");
+    const single = glmQuotaMeter((quotaResponse && quotaResponse.data) || quotaResponse, 0);
     if (single) {
       meters.push(single);
     }
   }
   if (!meters.length) {
     throw new Error("Coding Plan 响应缺少额度信息");
+  }
+  const usageSources = [
+    { response: responses && responses.models, prefix: "model", unit: "Tokens" },
+    { response: responses && responses.tools, prefix: "tool", unit: "次" }
+  ];
+  for (const source of usageSources) {
+    if (source.response?.success === false) {
+      continue;
+    }
+    collectUsageItems(source.response).forEach((item, index) => {
+      try {
+        const meter = quotaItemMeter(item, index, source.prefix, source.unit);
+        if (meter && !meters.some((existing) => existing.id === meter.id)) {
+          meters.push(meter);
+        }
+      } catch {
+        // Optional usage details must not invalidate a successful quota query.
+      }
+    });
   }
   return { primaryMeterId: meters[0].id, meters };
 }
@@ -368,7 +381,9 @@ async function executeGlmPlan(preset, context) {
   }
 
   const now = new Date();
-  const [models, tools] = await Promise.all([
+  // Validate the authoritative quota before querying optional usage details.
+  parseGlmPlan(quota);
+  const [models, tools] = await Promise.allSettled([
     context.requestJson({
       url: glmUsageUrl(preset.baseUrl, "/api/monitor/usage/model-usage", now),
       method: "GET",
@@ -380,7 +395,11 @@ async function executeGlmPlan(preset, context) {
       headers
     })
   ]);
-  return parseGlmPlan({ models, tools, quota });
+  return parseGlmPlan({
+    models: models.status === "fulfilled" ? models.value : null,
+    tools: tools.status === "fulfilled" ? tools.value : null,
+    quota
+  });
 }
 
 const PLAN_PRESETS = [

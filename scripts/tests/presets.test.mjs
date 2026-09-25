@@ -14,15 +14,12 @@ test("preset index preserves order and only exposes safe summaries", () => {
   assert.deepEqual(
     presets.map((preset) => preset.id),
     [
-      "deepseek-api", "kimi-api-cn", "kimi-api-global", "stepfun-api", "siliconflow-cn",
+      "deepseek-api", "kimi-api-cn", "kimi-api-global", "stepfun-api",
       "siliconflow-global", "302ai", "novita-ai", "openrouter-key", "minimax-token-plan",
-      "glm-coding-plan-cn", "zai-coding-plan", "xai-billing", "openai-organization",
-      "anthropic-organization", "openrouter-credits", "aihubmix"
+      "glm-coding-plan-cn", "zai-coding-plan", "aihubmix"
     ]
   );
   assert.ok(presets.every((preset) => !("url" in preset) && !("headers" in preset) && !("parse" in preset)));
-  assert.equal(presets.find((preset) => preset.id === "xai-billing").credentialLabel, "Management Key");
-  assert.equal(presets.find((preset) => preset.id === "openrouter-credits").credentialLabel, "Management Key");
   assert.equal(presets.find((preset) => preset.id === "aihubmix").credentialLabel, "System Access Token");
   assert.equal(presets.find((preset) => preset.id === "minimax-token-plan").defaultUnit, "次");
 });
@@ -43,7 +40,7 @@ test("official input normalization applies preset capabilities", () => {
       name: "DeepSeek API",
       apiKey: "key",
       manualLimit: 100,
-      currencyOverride: "CNY",
+      currencyOverride: "",
       refreshIntervalMinutes: 45
     }
   );
@@ -78,7 +75,6 @@ test("api and plan parsers retain their provider-specific semantics", () => {
     ["kimi-api-cn", { data: { available_balance: "12.5" } }, 12.5, "CNY"],
     ["kimi-api-global", { data: { balance: 9 } }, 9, "USD"],
     ["stepfun-api", { data: { balance: "30" } }, 30, "CNY"],
-    ["siliconflow-cn", { data: { balance: "42", totalBalance: "47" } }, 47, "CNY"],
     ["siliconflow-global", { data: { totalBalance: "7.5" } }, 7.5, "USD"],
     ["302ai", { data: { balance: 6 } }, 6, "USD"],
     ["novita-ai", { availableBalance: 123400 }, 12.34, "USD"],
@@ -222,6 +218,7 @@ test("api preset executors use current routes and provider-specific authorizatio
   assert.equal(novita.meters[0].remaining, 2.5);
   assert.equal(novitaRequests[0].url, "https://api.novita.ai/openapi/v1/billing/balance/detail");
   assert.equal(novitaRequests[0].headers.Authorization, "Bearer novita-key");
+  assert.equal(novitaRequests[0].headers["Content-Type"], "application/json");
 
   const aiHubMixRequests = [];
   const aiHubMix = await executeOfficialProvider("aihubmix", "fd-system-token", async (config) => {
@@ -230,6 +227,7 @@ test("api preset executors use current routes and provider-specific authorizatio
   });
   assert.equal(aiHubMix.meters[0].remaining, 3);
   assert.equal(aiHubMixRequests[0].headers.Authorization, "fd-system-token");
+  assert.equal(aiHubMixRequests[0].headers["Content-Type"], "application/json");
 });
 
 test("GLM executors add usage ranges and retry only authentication failures", async () => {
@@ -290,99 +288,87 @@ test("GLM executors add usage ranges and retry only authentication failures", as
   assert.equal(nonAuthAttempts, 1);
 });
 
-test("admin parsers and executors handle billing units and request sequences", async () => {
-  const credits = parseOfficialProviderResponse("openrouter-credits", {
-    data: { total_credits: 50, total_usage: 18.25 }
-  });
-  assert.equal(credits.meters[0].remaining, 31.75);
 
-  const xai = parseOfficialProviderResponse("xai-billing", {
-    prepaid: { total: { val: "-1250" } },
-    preview: { effectiveSpendingLimit: "20000", coreInvoice: { totalWithCorr: { val: "3500" } } }
-  });
-  assert.deepEqual(
-    [xai.meters[0].remaining, xai.meters[1].remaining, xai.meters[1].used, xai.meters[1].limit],
-    [12.5, 165, 35, 200]
-  );
 
-  const openai = parseOfficialProviderResponse("openai-organization", {
-    limit: { currency: "USD", threshold_amount: 10000 },
-    costPages: [{ data: [{ results: [{ amount: { value: 12.5, currency: "usd" } }] }] }]
-  });
-  assert.deepEqual([openai.meters[0].remaining, openai.meters[0].used, openai.meters[0].limit], [87.5, 12.5, 100]);
-
-  const anthropic = parseOfficialProviderResponse("anthropic-organization", [
-    { data: [{ results: [{ amount: "350", currency: "USD" }, { amount: "125", currency: "USD" }] }] }
-  ]);
-  assert.equal(anthropic.meters[0].used, 4.75);
-
-  const requestUrls = [];
-  const executed = await executeOfficialProvider("xai-billing", "xai-management", async (config) => {
-    requestUrls.push(config.url);
-    if (config.url.endsWith("/validation")) {
-      return { scope: "SCOPE_TEAM", scopeId: "team-123" };
-    }
-    if (config.url.endsWith("/prepaid/balance")) {
-      return { total: { val: "-500" } };
-    }
-    return { effectiveSpendingLimit: "10000", coreInvoice: { totalWithCorr: { val: "2500" } } };
-  });
-  assert.equal(executed.meters[0].remaining, 5);
-  assert.deepEqual(requestUrls, [
-    "https://management-api.x.ai/auth/management-keys/validation",
-    "https://management-api.x.ai/v1/billing/teams/team-123/prepaid/balance",
-    "https://management-api.x.ai/v1/billing/teams/team-123/postpaid/invoice/preview"
-  ]);
+test("retained simple presets use their documented routes and GET Bearer authentication", async () => {
+  const fixtures = [
+    ["deepseek-api", "https://api.deepseek.com/user/balance", { balance_infos: [{ currency: "USD", total_balance: "1" }] }],
+    ["kimi-api-cn", "https://api.moonshot.cn/v1/users/me/balance", { code: 0, status: true, data: { available_balance: 0 } }],
+    ["kimi-api-global", "https://api.moonshot.ai/v1/users/me/balance", { code: 0, status: true, data: { available_balance: 0 } }],
+    ["stepfun-api", "https://api.stepfun.com/v1/accounts", { balance: 0 }],
+    ["siliconflow-global", "https://api.siliconflow.com/v1/user/info", { code: 20000, status: true, data: { totalBalance: "0" } }],
+    ["302ai", "https://api.302.ai/dashboard/balance", { data: { balance: 0 } }],
+    ["openrouter-key", "https://openrouter.ai/api/v1/key", { data: { limit: null, limit_remaining: null, usage: 0 } }],
+    ["minimax-token-plan", "https://www.minimax.io/v1/token_plan/remains", { base_resp: { status_code: 0 }, model_remains: [{ model_name: "model", current_interval_total_count: 10, current_interval_usage_count: 0 }] }]
+  ];
+  for (const [id, url, response] of fixtures) {
+    let count = 0;
+    const snapshot = await executeOfficialProvider(id, "fixture-key", async (config) => {
+      count++;
+      assert.equal(config.url, url, id);
+      assert.equal(config.method, "GET", id);
+      assert.equal(config.headers.Authorization, "Bearer fixture-key", id);
+      return response;
+    });
+    assert.equal(count, 1, id);
+    assert.ok(snapshot.meters.length, id);
+  }
 });
 
-test("admin executors degrade optional limits and close the current UTC cost bucket", async () => {
-  const openAiUrls = [];
-  const openAi = await executeOfficialProvider("openai-organization", "sk-admin-test", async (config) => {
-    openAiUrls.push(config.url);
-    if (config.url.endsWith("/spend_limit")) {
-      throw Object.assign(new Error("not available"), { statusCode: 404 });
-    }
-    const url = new URL(config.url);
-    if (!url.searchParams.has("page")) {
-      return {
-        data: [{ results: [{ amount: { value: 12.5, currency: "usd" } }] }],
-        has_more: true,
-        next_page: "page-2"
-      };
-    }
-    return { data: [{ results: [{ amount: { value: 2.5, currency: "usd" } }] }], has_more: false };
-  });
-  assert.deepEqual(
-    [openAi.meters[0].label, openAi.meters[0].remaining, openAi.meters[0].used, openAi.meters[0].limit],
-    ["本月已用", null, 15, null]
-  );
-  assert.equal(openAiUrls.length, 3);
-  assert.match(openAiUrls[2], /page=page-2/);
+test("business failures cannot be accepted as successful balance or quota responses", () => {
+  for (const [id, response] of [
+    ["kimi-api-cn", { code: 1, data: { available_balance: 0 } }],
+    ["kimi-api-global", { status: false, data: { available_balance: 0 } }],
+    ["siliconflow-global", { code: 40100, data: { totalBalance: 0 } }],
+    ["aihubmix", { success: false, data: { quota: 0 } }],
+    ["minimax-token-plan", { base_resp: { status_code: 1004 }, model_remains: [{ used: 0 }] }],
+    ["zai-coding-plan", { success: false, data: { limits: [{ type: "TOKENS_LIMIT", percentage: 0 }] } }]
+  ]) assert.throws(() => parseOfficialProviderResponse(id, response), /未成功/, id);
+});
 
-  await assert.rejects(
-    executeOfficialProvider("openai-organization", "sk-admin-test", async (config) => {
-      if (config.url.endsWith("/spend_limit")) {
-        return { currency: "USD", threshold_amount: 10000 };
-      }
-      throw new Error("costs unavailable");
-    }),
-    /costs unavailable/
-  );
+test("OpenRouter respects period usage, explicit remaining and unlimited keys without inventing resets", () => {
+  for (const period of ["daily", "weekly", "monthly"]) {
+    const snapshot = parseOfficialProviderResponse("openrouter-key", { data: {
+      limit: 20, limit_remaining: 12, usage: 900, [`usage_${period}`]: 3,
+      limit_reset: period, byok_usage: 100, byok_usage_daily: 100
+    } });
+    const meter = snapshot.meters[0];
+    assert.equal(meter.remaining, 12);
+    assert.equal(meter.used, 3);
+    assert.equal(meter.resetAt, null);
+    assert.equal(meter.aggregate, false);
+  }
+  const unlimited = parseOfficialProviderResponse("openrouter-key", {
+    data: { limit: null, limit_remaining: null, usage: 0, limit_reset: null }
+  }).meters[0];
+  assert.deepEqual([unlimited.remaining, unlimited.used, unlimited.limit], [null, 0, null]);
+});
 
-  const before = new Date();
-  let anthropicRequest;
-  const anthropic = await executeOfficialProvider("anthropic-organization", "sk-ant-admin01-test", async (config) => {
-    anthropicRequest = config;
-    return { data: [], has_more: false };
-  });
-  const after = new Date();
-  assert.equal(anthropic.meters[0].used, 0);
-  const anthropicUrl = new URL(anthropicRequest.url);
-  const endingAt = new Date(anthropicUrl.searchParams.get("ending_at"));
-  const expectedEndings = [before, after].map((date) =>
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1)
-  );
-  assert.ok(expectedEndings.includes(endingAt.getTime()));
-  assert.equal(endingAt.getUTCHours(), 0);
-  assert.equal(anthropicRequest.headers["x-api-key"], "sk-ant-admin01-test");
+test("GLM optional errors and malformed usage do not erase authoritative quota", async () => {
+  for (const id of ["glm-coding-plan-cn", "zai-coding-plan"]) {
+    const snapshot = await executeOfficialProvider(id, "key", async ({ url }) => {
+      if (url.endsWith("/quota/limit")) return { success: true, data: { limits: [
+        { type: "TOKENS_LIMIT", percentage: 25 },
+        { type: "TIME_LIMIT", usage: 100, currentValue: 20 }
+      ] } };
+      if (url.includes("model-usage")) throw new Error("optional endpoint unavailable");
+      return { data: { items: [{ name: "invalid", usage: "bad-number" }, { name: "valid", usage: 2 }] } };
+    });
+    assert.deepEqual(snapshot.meters.slice(0, 2).map((m) => [m.remaining, m.used, m.limit, m.unit]), [
+      [75, 25, 100, "%"], [80, 20, 100, "次"]
+    ]);
+    assert.equal(snapshot.meters.length, 3);
+    assert.equal(snapshot.meters[2].used, 2);
+    const unavailableUsage = parseOfficialProviderResponse(id, {
+      quota: { data: { limits: [{ type: "TOKENS_LIMIT", percentage: 0 }] } },
+      models: { success: false, data: { items: [{ name: "rejected", usage: 50 }] } }
+    });
+    assert.equal(unavailableUsage.meters.length, 1);
+    let attempts = 0;
+    await assert.rejects(executeOfficialProvider(id, "key", async () => {
+      attempts++;
+      return { success: true, data: { limits: [] } };
+    }), /缺少额度信息/);
+    assert.equal(attempts, 1, "invalid main quota must stop before optional queries");
+  }
 });

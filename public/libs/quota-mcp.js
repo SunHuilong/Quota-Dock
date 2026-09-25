@@ -103,13 +103,15 @@ function primaryMeter(provider, meters) {
 
 function providerIssueCode(provider) {
   const source = provider && typeof provider === "object" ? provider : {};
+  if (source.status === "ok") {
+    return null;
+  }
 
   return {
     unavailable: "preset_unavailable",
     unconfigured: "missing_credential",
     error: "refresh_failed",
-    pending: "not_checked",
-    ok: null
+    pending: "not_checked"
   }[source.status] ?? "not_checked";
 }
 
@@ -193,6 +195,9 @@ function sumBalancesByUnit(providers) {
   const totals = new Map();
 
   for (const provider of Array.isArray(providers) ? providers : []) {
+    if (providerStatus(provider) === "unavailable") {
+      continue;
+    }
     for (const meter of providerMeters(provider)) {
       if (meter.kind !== "balance" || !meter.aggregate || meter.remaining === null) {
         continue;

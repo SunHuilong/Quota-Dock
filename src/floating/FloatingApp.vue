@@ -176,7 +176,9 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <small>更新：{{ formatTime(provider.lastCheckedAt) }}</small>
-        <p v-if="provider.lastError" class="floating-error">{{ provider.lastError }}</p>
+        <p v-if="provider.officialPresetUnavailableReason || provider.lastError" class="floating-error">
+          {{ provider.officialPresetUnavailableReason || provider.lastError }}
+        </p>
       </article>
     </section>
   </main>

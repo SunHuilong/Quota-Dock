@@ -107,6 +107,9 @@ export function sumBalancesByUnit(providers: QuotaProvider[]): BalanceTotal[] {
   const totals = new Map<string, number>();
 
   for (const provider of providers) {
+    if (provider.status === "unavailable") {
+      continue;
+    }
     for (const meter of provider.snapshot?.meters || []) {
       if (meter.kind !== "balance" || !meter.aggregate || meter.remaining === null) {
         continue;
