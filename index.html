@@ -4,6 +4,24 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Quota Dock - AI额度看板</title>
+    <script>
+      (function () {
+        try {
+          var mode = window.localStorage.getItem("quota-dock/theme-mode");
+          if (mode !== "light" && mode !== "dark" && mode !== "system") mode = "system";
+          var isDark =
+            mode === "dark" ||
+            (mode === "system" &&
+              (window.utools && typeof window.utools.isDarkColors === "function"
+                ? Boolean(window.utools.isDarkColors())
+                : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches));
+          var theme = isDark ? "dark" : "light";
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.dataset.themeMode = mode;
+          document.documentElement.style.colorScheme = theme;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="main-body">
     <div id="app"></div>

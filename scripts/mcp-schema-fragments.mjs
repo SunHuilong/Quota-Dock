@@ -5,6 +5,14 @@ const providerStatus = {
   type: "string",
   enum: ["ok", "error", "unconfigured", "unavailable", "pending"]
 };
+const alertState = {
+  type: "string",
+  enum: ["none", "warning", "critical"]
+};
+const floatingDensity = {
+  type: "string",
+  enum: ["expanded", "compact"]
+};
 const errorCode = {
   type: "string",
   enum: [
@@ -13,7 +21,8 @@ const errorCode = {
     "refresh_failed",
     "not_checked",
     "stale",
-    "low_remaining"
+    "low_remaining",
+    "low_balance"
   ]
 };
 
@@ -32,6 +41,8 @@ const providerProperties = {
   checkedAt: nullableString,
   stale: { type: "boolean" },
   floatingVisible: { type: "boolean" },
+  alertState,
+  activeAlertCount: nonNegativeInteger,
   primaryMeter: { anyOf: [{ $ref: "#/$defs/meter" }, { type: "null" }] },
   error: { anyOf: [{ $ref: "#/$defs/safeError" }, { type: "null" }] }
 };
@@ -50,10 +61,22 @@ export const schemaDefs = {
     remainingPercent: { ...nullableNumber, minimum: 0, maximum: 100 },
     aggregate: { type: "boolean" }
   }),
+  alertSummary: strictObject({
+    code: errorCode,
+    severity: { type: "string", enum: ["warning", "critical"] },
+    meterId: nullableString,
+    meterLabel: nullableString,
+    remaining: nullableNumber,
+    remainingPercent: { ...nullableNumber, minimum: 0, maximum: 100 },
+    unit: nullableString,
+    threshold: nullableNumber,
+    message: { type: "string" }
+  }),
   providerSummary: strictObject(providerProperties),
   providerDetail: strictObject({
     ...providerProperties,
-    meters: { type: "array", items: { $ref: "#/$defs/meter" } }
+    meters: { type: "array", items: { $ref: "#/$defs/meter" } },
+    alerts: { type: "array", items: { $ref: "#/$defs/alertSummary" } }
   }),
   statusCounts: strictObject({
     ok: nonNegativeInteger,
@@ -80,7 +103,8 @@ export const schemaDefs = {
   }),
   thresholds: strictObject({
     remainingPercentBelow: { type: "number", minimum: 0, maximum: 100 },
-    staleAfterMinutes: { type: "number", exclusiveMinimum: 0, maximum: 525600 }
+    staleAfterMinutes: { type: "number", exclusiveMinimum: 0, maximum: 525600 },
+    useProviderAlertRules: { type: "boolean" }
   }),
   healthIssue: strictObject({
     providerId: { type: "string" },
@@ -90,7 +114,10 @@ export const schemaDefs = {
     message: { type: "string" },
     meterId: nullableString,
     meterLabel: nullableString,
-    remainingPercent: { ...nullableNumber, minimum: 0, maximum: 100 }
+    remainingPercent: { ...nullableNumber, minimum: 0, maximum: 100 },
+    remaining: nullableNumber,
+    unit: nullableString,
+    threshold: nullableNumber
   }),
   floatingProvider: strictObject({
     providerId: { type: "string" },
@@ -101,7 +128,7 @@ export const schemaDefs = {
 
 const dependencies = {
   providerSummary: ["meter", "safeError"],
-  providerDetail: ["meter", "safeError"],
+  providerDetail: ["meter", "safeError", "alertSummary"],
   refreshOutcome: ["safeError"],
   refreshBatch: ["refreshOutcome", "safeError"]
 };
@@ -126,4 +153,4 @@ export function withSchemaDefs(schema, names) {
   };
 }
 
-export { nonNegativeInteger, nullableString, strictObject };
+export { floatingDensity, nonNegativeInteger, nullableString, strictObject };

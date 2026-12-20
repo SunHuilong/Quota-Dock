@@ -4,6 +4,45 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Quota Dock 浮窗</title>
+    <style>
+      html,
+      body {
+        background: transparent !important;
+      }
+    </style>
+    <script>
+      (function () {
+        try {
+          var params = new URLSearchParams(window.location.search);
+          var visual = params.get("visual-theme");
+          var stored = null;
+          if (window.utools && window.utools.dbStorage && typeof window.utools.dbStorage.getItem === "function") {
+            stored = window.utools.dbStorage.getItem("quota-dock/theme-mode");
+          }
+          if (stored !== "light" && stored !== "dark" && stored !== "system") {
+            try {
+              stored = window.localStorage.getItem("quota-dock/theme-mode");
+            } catch (_) {}
+          }
+          var mode = stored === "light" || stored === "dark" || stored === "system" ? stored : "system";
+          var isDark =
+            window.utools && typeof window.utools.isDarkColors === "function"
+              ? Boolean(window.utools.isDarkColors())
+              : Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var theme =
+            visual === "dark" || visual === "light"
+              ? visual
+              : mode === "system"
+                ? isDark
+                  ? "dark"
+                  : "light"
+                : mode;
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.dataset.themeMode = mode;
+          document.documentElement.style.colorScheme = theme;
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body class="floating-body">
     <div id="floating-app"></div>

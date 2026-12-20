@@ -1,29 +1,70 @@
 "use strict";
 
-const BALANCE_ROUTE = "/v1/usage";
 const DEFAULT_UNIT = "USD";
 const DEFAULT_PRICE_MULTIPLIER = 1;
 const DEFAULT_REFRESH_MINUTES = 30;
 const MIN_REFRESH_MINUTES = 1;
 const MAX_REFRESH_MINUTES = 1440;
 const REQUEST_TIMEOUT_MS = 15000;
-const REQUEST_METHOD_GET = "GET";
-const REQUEST_METHOD_POST = "POST";
-const AUTH_PLACEMENT_HEADER = "header";
-const AUTH_PLACEMENT_BODY = "body";
 const PROVIDER_MODE_RELAY = "relay";
 const PROVIDER_MODE_OFFICIAL = "official";
 const QUOTA_METER_KINDS = new Set(["balance", "quota", "spend"]);
-const DEFAULT_JSON_PATHS = {
-  balance: "",
-  used: "",
-  limit: "",
-  resetAt: "",
-  unit: ""
-};
 
-function normalizeBaseUrl(rawValue) {
+function isNumericInput(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value);
+  }
+  if (typeof value === "string") {
+    return Boolean(value.trim()) && Number.isFinite(Number(value));
+  }
+  return false;
+}
+
+function isLoopbackHostname(rawHostname) {
+  const host = String(rawHostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+
+  if (!host) {
+    return false;
+  }
+
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+
+  if (host === "[::1]" || host === "::1") {
+    return true;
+  }
+
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) {
+    return host
+      .split(".")
+      .map(Number)
+      .every((octet) => octet >= 0 && octet <= 255);
+  }
+
+  return false;
+}
+
+function isNonLocalHttpUrl(rawValue) {
   const value = String(rawValue || "").trim();
+  if (!value) {
+    return false;
+  }
+
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" && Boolean(parsed.hostname) && !isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeBaseUrl(rawValue, options) {
+  const value = String(rawValue || "").trim();
+  const allowInsecureHttp = Boolean(options && options.allowInsecureHttp);
 
   if (!value) {
     throw new Error("请填写站点地址");
@@ -48,67 +89,31 @@ function normalizeBaseUrl(rawValue) {
     throw new Error("站点地址不能包含用户名或密码");
   }
 
+  if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname) && !allowInsecureHttp) {
+    throw new Error("非本机站点默认要求使用 HTTPS；如确需访问局域网 HTTP 服务，请在可选设置中开启「允许非本机 HTTP」");
+  }
+
   parsed.hash = "";
   parsed.search = "";
   return parsed.toString().replace(/\/+$/, "");
 }
 
-function normalizeRequestMethod(value) {
-  const method = String(value || REQUEST_METHOD_GET)
-    .trim()
-    .toUpperCase();
-
-  if (method !== REQUEST_METHOD_GET && method !== REQUEST_METHOD_POST) {
-    throw new Error("请求方式仅支持 GET 或 POST");
-  }
-
-  return method;
-}
-
-function normalizeAuthPlacement(value) {
-  const placement = String(value || AUTH_PLACEMENT_HEADER)
-    .trim()
-    .toLowerCase();
-
-  if (placement !== AUTH_PLACEMENT_HEADER && placement !== AUTH_PLACEMENT_BODY) {
-    throw new Error("鉴权位置仅支持 Header 或 Body");
-  }
-
-  return placement;
-}
-
-function normalizeRequestPath(rawValue) {
-  const value = String(rawValue || "").trim();
-
-  if (!value) {
-    throw new Error("请填写请求 Path");
-  }
-
-  if (/^https?:\/\//i.test(value) || value.startsWith("//")) {
-    throw new Error("请求 Path 只填写路径，不要填写完整 URL");
-  }
-
-  return value.startsWith("/") ? value : `/${value}`;
-}
-
-function buildAdvancedUrl(baseUrl, requestPath) {
-  return `${normalizeBaseUrl(baseUrl)}${normalizeRequestPath(requestPath)}`;
-}
-
 function clampRefreshInterval(value) {
-  const numberValue = Number(value);
-
-  if (!Number.isFinite(numberValue)) {
+  if (!isNumericInput(value)) {
     return DEFAULT_REFRESH_MINUTES;
   }
 
-  const rounded = Math.round(numberValue);
+  const rounded = Math.round(Number(value));
   return Math.min(MAX_REFRESH_MINUTES, Math.max(MIN_REFRESH_MINUTES, rounded));
 }
 
 function normalizeManualLimit(value) {
   if (value === undefined || value === null || (typeof value === "string" && !value.trim())) {
     return null;
+  }
+
+  if (!isNumericInput(value)) {
+    throw new Error("备用总额度必须是大于 0 的数字");
   }
 
   const numberValue = Number(value);
@@ -122,6 +127,10 @@ function normalizeManualLimit(value) {
 function normalizePriceMultiplier(value) {
   if (value === undefined || value === null || (typeof value === "string" && !value.trim())) {
     return DEFAULT_PRICE_MULTIPLIER;
+  }
+
+  if (!isNumericInput(value)) {
+    throw new Error("价格倍率必须是大于 0 的数字");
   }
 
   const numberValue = Number(value);
@@ -157,7 +166,7 @@ function normalizeCurrencyOverride(value) {
 }
 
 function nullableFiniteNumber(value) {
-  if (value === undefined || value === null || (typeof value === "string" && !value.trim())) {
+  if (!isNumericInput(value)) {
     return null;
   }
 
@@ -225,11 +234,13 @@ function normalizeQuotaSnapshot(snapshot, options) {
     primary.limit = manualLimit;
   }
 
-  if (primary.limit !== null) {
-    if (primary.remaining === null && primary.used !== null) {
-      primary.remaining = primary.limit - primary.used;
-    } else if (primary.used === null && primary.remaining !== null) {
-      primary.used = Math.max(0, primary.limit - primary.remaining);
+  for (const meter of meters) {
+    if (meter.limit !== null) {
+      if (meter.remaining === null && meter.used !== null) {
+        meter.remaining = meter.limit - meter.used;
+      } else if (meter.used === null && meter.remaining !== null) {
+        meter.used = Math.max(0, meter.limit - meter.remaining);
+      }
     }
   }
 
@@ -300,7 +311,14 @@ function getProviderStatus(provider) {
   if (source.mode === PROVIDER_MODE_OFFICIAL && source.officialPresetAvailable === false) {
     return "unavailable";
   }
-  if (!source.hasApiKey) {
+  if (source.mode === PROVIDER_MODE_RELAY && source.relayPresetAvailable === false) {
+    return "unavailable";
+  }
+  const configured =
+    typeof source.credentialConfigured === "boolean"
+      ? source.credentialConfigured
+      : Boolean(source.hasApiKey);
+  if (!configured) {
     return "unconfigured";
   }
   if (source.lastError) {
@@ -312,140 +330,8 @@ function getProviderStatus(provider) {
   return "ok";
 }
 
-function defaultAdvancedHeaders(authPlacement) {
-  const placement = normalizeAuthPlacement(authPlacement);
-  const headers = {
-    Accept: "application/json"
-  };
-
-  if (placement === AUTH_PLACEMENT_HEADER) {
-    headers.Authorization = "Bearer {{token}}";
-  } else {
-    headers["Content-Type"] = "application/json";
-  }
-
-  return headers;
-}
-
-function getDefaultAdvancedHeadersText(authPlacement) {
-  return JSON.stringify(defaultAdvancedHeaders(authPlacement), null, 2);
-}
-
-function getDefaultAdvancedBodyText(authPlacement) {
-  return normalizeAuthPlacement(authPlacement) === AUTH_PLACEMENT_BODY
-    ? JSON.stringify({ token: "{{token}}" }, null, 2)
-    : "";
-}
-
 function normalizeBodyForJson(body) {
   return String(body || "").replace(/^\uFEFF/, "").trim();
-}
-
-function parseJsonText(rawValue, label) {
-  try {
-    return JSON.parse(normalizeBodyForJson(rawValue));
-  } catch {
-    throw new Error(`${label} 不是有效的 JSON`);
-  }
-}
-
-function parseJsonObjectText(rawValue, fallbackObject, label) {
-  const text = String(rawValue || "").trim();
-  const parsed = text ? parseJsonText(text, label) : fallbackObject;
-
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`${label} 必须是 JSON 对象`);
-  }
-
-  return parsed;
-}
-
-function normalizeJsonTemplateText(rawValue, fallbackText, label, options) {
-  const text = String(rawValue || "").trim() || fallbackText || "";
-
-  if (!text) {
-    return "";
-  }
-
-  const parsed = parseJsonText(text, label);
-  if (options && options.requireObject && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
-    throw new Error(`${label} 必须是 JSON 对象`);
-  }
-
-  return text;
-}
-
-function normalizeJsonPaths(jsonPaths) {
-  const source = jsonPaths && typeof jsonPaths === "object" && !Array.isArray(jsonPaths) ? jsonPaths : {};
-
-  return {
-    balance: String(source.balance || "").trim(),
-    used: String(source.used || "").trim(),
-    limit: String(source.limit || "").trim(),
-    resetAt: String(source.resetAt || "").trim(),
-    unit: String(source.unit || "").trim()
-  };
-}
-
-function normalizeProviderInput(input, options) {
-  const isUpdate = Boolean(options && options.isUpdate);
-  const requireJsonPaths = !options || options.requireJsonPaths !== false;
-  const name = String(input && input.name ? input.name : "").trim();
-  const apiKey = String(input && input.apiKey ? input.apiKey : "").trim();
-  const requestMethod = normalizeRequestMethod(input && input.requestMethod);
-  const authPlacement = normalizeAuthPlacement(input && input.authPlacement);
-  const requestPath = normalizeRequestPath((input && input.requestPath) || BALANCE_ROUTE);
-  const requestHeaders = normalizeJsonTemplateText(
-    input && input.requestHeaders,
-    getDefaultAdvancedHeadersText(authPlacement),
-    "Headers",
-    { requireObject: true }
-  );
-  const requestBody = normalizeJsonTemplateText(
-    input && input.requestBody,
-    requestMethod === REQUEST_METHOD_POST ? getDefaultAdvancedBodyText(authPlacement) : "",
-    "Body"
-  );
-  const jsonPaths = normalizeJsonPaths(input && input.jsonPaths);
-  const manualLimit = normalizeManualLimit(input && input.manualLimit);
-  const defaultUnit = normalizeDefaultUnit(input && input.defaultUnit);
-  const priceMultiplier = normalizePriceMultiplier(input && input.priceMultiplier);
-
-  if (manualLimit !== null) {
-    jsonPaths.limit = "";
-  }
-
-  if (!name) {
-    throw new Error("请填写名称");
-  }
-
-  if (!isUpdate && !apiKey) {
-    throw new Error("请填写 API Key");
-  }
-
-  if (authPlacement === AUTH_PLACEMENT_BODY && requestMethod !== REQUEST_METHOD_POST) {
-    throw new Error("Token 放在 Body 时请求方式必须是 POST");
-  }
-
-  if (requireJsonPaths && !jsonPaths.balance && ((!jsonPaths.limit && manualLimit === null) || !jsonPaths.used)) {
-    throw new Error("请设置余额字段路径，或同时设置已用余额路径与总额度路径/备用总额度");
-  }
-
-  return {
-    name,
-    baseUrl: normalizeBaseUrl(input && input.baseUrl),
-    apiKey,
-    refreshIntervalMinutes: clampRefreshInterval(input && input.refreshIntervalMinutes),
-    requestPath,
-    requestMethod,
-    authPlacement,
-    requestHeaders,
-    requestBody,
-    jsonPaths,
-    manualLimit,
-    defaultUnit,
-    priceMultiplier
-  };
 }
 
 function findBracketEnd(path, startIndex) {
@@ -577,7 +463,7 @@ function getJsonPathValue(source, path) {
       continue;
     }
 
-    if (typeof current !== "object") {
+    if (typeof current !== "object" || !Object.prototype.hasOwnProperty.call(current, segment)) {
       return undefined;
     }
 
@@ -585,143 +471,6 @@ function getJsonPathValue(source, path) {
   }
 
   return current;
-}
-
-function readJsonPathValue(response, path, label) {
-  if (!path) {
-    return undefined;
-  }
-
-  const value = getJsonPathValue(response, path);
-  if (value === undefined) {
-    throw new Error(`${label}路径未找到`);
-  }
-
-  return value;
-}
-
-function toFiniteNumber(value, label) {
-  if (typeof value === "string" && !value.trim()) {
-    throw new Error(`${label}不是有效数字`);
-  }
-
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue)) {
-    throw new Error(`${label}不是有效数字`);
-  }
-
-  return numberValue;
-}
-
-function optionalNumberFromPath(response, path, label) {
-  const value = readJsonPathValue(response, path, label);
-  return value === undefined || value === null ? null : toFiniteNumber(value, label);
-}
-
-function optionalStringFromPath(response, path, label) {
-  const value = readJsonPathValue(response, path, label);
-  return value === undefined || value === null || value === "" ? null : String(value);
-}
-
-function parseProviderBalanceResponse(response, jsonPaths, manualLimitValue, defaultUnitValue, priceMultiplierValue) {
-  if (!response || typeof response !== "object" || Array.isArray(response)) {
-    throw new Error("响应不是有效的 JSON 对象");
-  }
-
-  const paths = normalizeJsonPaths(jsonPaths);
-  const manualLimit = normalizeManualLimit(manualLimitValue);
-  const priceMultiplier = normalizePriceMultiplier(priceMultiplierValue);
-  const responseLimit = optionalNumberFromPath(response, paths.limit, "总额度字段");
-  const rawLimit = manualLimit ?? responseLimit;
-  const limit = rawLimit === null ? null : rawLimit * priceMultiplier;
-  let used = optionalNumberFromPath(response, paths.used, "已用余额字段");
-  let remaining;
-
-  if (used !== null) {
-    used *= priceMultiplier;
-  }
-
-  if (paths.balance) {
-    remaining =
-      toFiniteNumber(readJsonPathValue(response, paths.balance, "余额字段"), "余额字段") * priceMultiplier;
-  } else if (limit !== null && used !== null) {
-    remaining = limit - used;
-  } else {
-    throw new Error("请设置余额字段路径，或同时设置总额度和已用余额路径");
-  }
-
-  if (used === null && limit !== null) {
-    used = Math.max(0, limit - remaining);
-  }
-
-  return {
-    remaining,
-    unit: optionalStringFromPath(response, paths.unit, "单位字段") || normalizeDefaultUnit(defaultUnitValue),
-    limit,
-    used,
-    resetAt: optionalStringFromPath(response, paths.resetAt, "重置时间字段")
-  };
-}
-
-function replaceTokenTemplates(value, apiKey) {
-  if (typeof value === "string") {
-    return value.replace(/\{\{\s*token\s*\}\}/g, apiKey);
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => replaceTokenTemplates(item, apiKey));
-  }
-
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, replaceTokenTemplates(item, apiKey)])
-    );
-  }
-
-  return value;
-}
-
-function hasHeader(headers, name) {
-  const normalizedName = String(name).toLowerCase();
-  return Object.keys(headers).some((key) => key.toLowerCase() === normalizedName);
-}
-
-function buildProviderRequestConfig(provider, apiKey) {
-  const authPlacement = normalizeAuthPlacement(provider && provider.authPlacement);
-  const method = normalizeRequestMethod(provider && provider.requestMethod);
-  const headers = replaceTokenTemplates(
-    parseJsonObjectText(provider && provider.requestHeaders, defaultAdvancedHeaders(authPlacement), "Headers"),
-    apiKey
-  );
-  let body = null;
-
-  if (!hasHeader(headers, "User-Agent")) {
-    headers["User-Agent"] = "cc-switch/1.0";
-  }
-
-  if (!hasHeader(headers, "Accept")) {
-    headers.Accept = "application/json";
-  }
-
-  if (method === REQUEST_METHOD_POST) {
-    const bodyText = String(provider && provider.requestBody ? provider.requestBody : getDefaultAdvancedBodyText(authPlacement)).trim();
-
-    if (bodyText) {
-      const parsedBody = replaceTokenTemplates(parseJsonText(bodyText, "Body"), apiKey);
-      body = JSON.stringify(parsedBody);
-
-      if (!hasHeader(headers, "Content-Type")) {
-        headers["Content-Type"] = "application/json";
-      }
-    }
-  }
-
-  return {
-    url: buildAdvancedUrl(provider && provider.baseUrl, provider && provider.requestPath),
-    method,
-    headers,
-    body
-  };
 }
 
 function shouldRefreshProvider(provider, nowMs) {
@@ -770,33 +519,23 @@ function createResponseErrorMessage(message, detail) {
 }
 
 module.exports = {
-  BALANCE_ROUTE,
   DEFAULT_UNIT,
   DEFAULT_PRICE_MULTIPLIER,
   DEFAULT_REFRESH_MINUTES,
   MIN_REFRESH_MINUTES,
   MAX_REFRESH_MINUTES,
   REQUEST_TIMEOUT_MS,
-  REQUEST_METHOD_GET,
-  REQUEST_METHOD_POST,
-  AUTH_PLACEMENT_HEADER,
-  AUTH_PLACEMENT_BODY,
   PROVIDER_MODE_RELAY,
   PROVIDER_MODE_OFFICIAL,
-  DEFAULT_JSON_PATHS,
+  isNumericInput,
+  isLoopbackHostname,
+  isNonLocalHttpUrl,
   normalizeBaseUrl,
-  normalizeRequestMethod,
-  normalizeAuthPlacement,
-  normalizeRequestPath,
-  buildAdvancedUrl,
   clampRefreshInterval,
-  getDefaultAdvancedHeadersText,
-  getDefaultAdvancedBodyText,
-  normalizeJsonPaths,
-  normalizeProviderInput,
   normalizeProviderMode,
   normalizeCurrencyOverride,
   normalizeManualLimit,
+  normalizePriceMultiplier,
   normalizeDefaultUnit,
   normalizeQuotaMeter,
   normalizeQuotaSnapshot,
@@ -807,8 +546,6 @@ module.exports = {
   getProviderStatus,
   parseJsonPath,
   getJsonPathValue,
-  parseProviderBalanceResponse,
-  buildProviderRequestConfig,
   normalizeBodyForJson,
   summarizeResponseBody,
   createResponseErrorMessage,

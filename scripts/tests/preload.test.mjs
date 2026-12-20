@@ -105,7 +105,7 @@ function executePreload(pathname) {
   const preloadPath = resolve("public/preload.js");
   const preloadRequire = createRequire(preloadPath);
   const utools = createUtoolsMock();
-  const window = { location: { pathname }, utools };
+  const window = { location: { pathname }, utools, close() {} };
   const context = {
     window,
     console,
@@ -120,21 +120,53 @@ function executePreload(pathname) {
   return { window, utools };
 }
 
-test("main preload exposes the v2 bridge without templates and registers MCP tools", async () => {
+test("main preload exposes the v3 bridge, registers MCP tools, and wires uTools lifecycle hooks", async () => {
   const { window, utools } = executePreload("/index.html");
   assert.equal(window.__quotaPreloadReady, true);
   assert.equal(window.__quotaPreloadError, null);
   assert.deepEqual([...utools.registeredTools.keys()], [...MCP_TOOL_NAMES]);
   assert.equal(typeof window.quotaBridge.listProviderTemplates, "undefined");
+  assert.equal(typeof window.quotaBridge.testProviderRequest, "undefined");
+  assert.equal(typeof window.quotaBridge.listRelayProviderPresets, "function");
+  assert.equal(typeof window.quotaBridge.testRelayProvider, "function");
   assert.equal(typeof window.quotaBridge.syncFloatingWindow, "undefined");
+  assert.equal(typeof window.quotaBridge.getAlertSettings, "function");
+  assert.equal(typeof window.quotaBridge.saveAlertSettings, "function");
+  assert.equal(typeof window.quotaBridge.snoozeProviderAlert, "function");
+  assert.equal(typeof window.quotaBridge.setSubInput, "function");
+  assert.equal(typeof window.quotaBridge.consumeFocusIntent, "function");
+  assert.equal(typeof window.floatingBridge.openMainPanel, "function");
+  assert.ok(utools.hooks.onMainPush);
+  assert.ok(utools.hooks.onPluginEnter);
+  assert.ok(utools.hooks.onDbPull);
+  assert.ok(utools.hooks.onScheduleTrigger);
+
   const presets = window.quotaBridge.listOfficialProviderPresets();
   assert.equal(typeof presets.then, "function");
-  assert.equal((await presets).length, 12);
+  const list = await presets;
+  assert.ok(list.length >= 20, `expected >=20 active presets, got ${list.length}`);
+  assert.ok(list.every((item) => item.credentialFieldCount === 1 || item.credentialFieldCount === 2));
+
+  const relayList = await window.quotaBridge.listRelayProviderPresets();
+  assert.deepEqual(
+    relayList.map((item) => item.id),
+    ["sub2api", "new-api-token", "new-api-user", "openai-billing", "litellm-key"]
+  );
+  assert.ok(relayList.every((item) => item.credentialFieldCount === 1 || item.credentialFieldCount === 2));
 });
 
-test("floating preload keeps its independent bridge but does not register MCP tools", () => {
+test("floating preload exposes floatingBridge without registering MCP tools or mainPush", () => {
   const { window, utools } = executePreload("C:/plugin/floating.html");
   assert.equal(window.__quotaPreloadReady, true);
   assert.equal(typeof window.quotaBridge.refreshDueProviders, "function");
+  assert.equal(typeof window.floatingBridge.reportFloatingLayout, "function");
+  assert.equal(typeof window.floatingBridge.openMainPanel, "function");
+  assert.equal(typeof window.floatingBridge.dockFloatingWindow, "function");
   assert.equal(utools.registeredTools.size, 0);
+  assert.equal(utools.hooks.onMainPush, null);
+
+  window.floatingBridge.openMainPanel({ focusProviderId: "p-1", triggerRefresh: true });
+  assert.equal(utools.redirects.length, 1);
+  assert.deepEqual([...utools.redirects[0].label], ["Quota Dock - AI额度看板", "Quota Dock"]);
+  assert.equal(utools.sentToParent[0].channel, "floating:focus-main");
 });

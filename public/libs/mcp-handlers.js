@@ -9,6 +9,8 @@ const {
   projectProviderDetail
 } = require("./quota-mcp.js");
 
+const VALID_FLOATING_DENSITIES = new Set(["expanded", "compact"]);
+
 function normalizeToolInput(input, allowedProperties) {
   const source = input === undefined || input === null ? {} : input;
   if (!source || typeof source !== "object" || Array.isArray(source)) {
@@ -80,12 +82,26 @@ function createMcpHandlers(options) {
     };
   }
 
+  async function safeAlertSettings() {
+    if (typeof quotaService.getAlertSettings === "function") {
+      try {
+        return await quotaService.getAlertSettings();
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
   async function quotaOverview(input, ctx) {
     normalizeToolInput(input, []);
     const refresh = await quotaService.refreshBatch("all", undefined, ctx);
-    const providers = await quotaService.listProviders();
+    const [providers, globalSettings] = await Promise.all([
+      quotaService.listProviders(),
+      safeAlertSettings()
+    ]);
     return {
-      ...createOverview(providers, currentOptions()),
+      ...createOverview(providers, currentOptions({ globalSettings })),
       refresh
     };
   }
@@ -94,8 +110,11 @@ function createMcpHandlers(options) {
     const source = normalizeToolInput(input, ["providerId"]);
     const providerId = normalizeProviderId(source.providerId);
     const refresh = await quotaService.refreshBatch("selected", [providerId], ctx);
-    const provider = await quotaService.getProvider(providerId);
-    const projectionOptions = currentOptions();
+    const [provider, globalSettings] = await Promise.all([
+      quotaService.getProvider(providerId),
+      safeAlertSettings()
+    ]);
+    const projectionOptions = currentOptions({ globalSettings });
     return {
       generatedAt: new Date(projectionOptions.nowMs).toISOString(),
       refresh,
@@ -113,12 +132,19 @@ function createMcpHandlers(options) {
   }
 
   async function quotaHealthCheck(input, ctx) {
-    const source = normalizeToolInput(input, ["remainingPercentBelow", "staleAfterMinutes"]);
+    const source = normalizeToolInput(input, [
+      "remainingPercentBelow",
+      "staleAfterMinutes",
+      "useProviderAlertRules"
+    ]);
     const thresholds = normalizeHealthThresholds(source);
     const refresh = await quotaService.refreshBatch("all", undefined, ctx);
-    const providers = await quotaService.listProviders();
+    const [providers, globalSettings] = await Promise.all([
+      quotaService.listProviders(),
+      safeAlertSettings()
+    ]);
     return {
-      ...createHealthReport(providers, thresholds, { nowMs: now() }),
+      ...createHealthReport(providers, thresholds, { nowMs: now(), globalSettings }),
       refresh
     };
   }
@@ -133,17 +159,22 @@ function createMcpHandlers(options) {
     const presets = await quotaService.listOfficialProviderPresets();
     const platforms = presets
       .filter((preset) => category === null || preset.category === category)
-      .map((preset) => ({
-        id: preset.id,
-        name: preset.name,
-        category: preset.category,
-        categoryLabel: preset.categoryLabel,
-        credentialLabel: preset.credentialLabel,
-        credentialHelp: preset.credentialHelp,
-        defaultUnit: preset.defaultUnit,
-        supportsManualLimit: preset.supportsManualLimit,
-        supportsCurrencyOverride: preset.supportsCurrencyOverride
-      }));
+      .map((preset) => {
+        const secondary = preset.secondaryCredential || null;
+        return {
+          id: preset.id,
+          name: preset.name,
+          category: preset.category,
+          categoryLabel: preset.categoryLabel,
+          credentialLabel: preset.credentialLabel,
+          credentialHelp: preset.credentialHelp,
+          credentialFieldCount: preset.credentialFieldCount || (secondary ? 2 : 1),
+          secondaryCredentialLabel: secondary ? String(secondary.label || "") || null : null,
+          defaultUnit: preset.defaultUnit,
+          supportsManualLimit: preset.supportsManualLimit,
+          supportsCurrencyOverride: preset.supportsCurrencyOverride
+        };
+      });
 
     return {
       generatedAt: new Date(now()).toISOString(),
@@ -155,8 +186,13 @@ function createMcpHandlers(options) {
 
   async function getFloatingState() {
     const providers = await quotaService.listProviders();
+    const prefs =
+      typeof floatingController.getPrefs === "function" ? floatingController.getPrefs() : null;
+    const density =
+      prefs && VALID_FLOATING_DENSITIES.has(prefs.density) ? prefs.density : "expanded";
     return {
       isOpen: floatingController.isOpen(),
+      density,
       providers: providers.map((provider) => ({
         providerId: provider.id,
         name: provider.name,
@@ -166,13 +202,16 @@ function createMcpHandlers(options) {
   }
 
   async function quotaFloatingWindow(input) {
-    const source = normalizeToolInput(input, ["action"]);
+    const source = normalizeToolInput(input, ["action", "density"]);
     if (source.action !== "open" && source.action !== "close") {
       throw new TypeError("action 必须是 open 或 close");
     }
+    if (source.density !== undefined && !VALID_FLOATING_DENSITIES.has(source.density)) {
+      throw new TypeError("density 必须是 expanded 或 compact");
+    }
 
     if (source.action === "open") {
-      await floatingController.open();
+      await floatingController.open(source.density ? { density: source.density } : undefined);
     } else {
       await floatingController.close();
     }
@@ -189,7 +228,8 @@ function createMcpHandlers(options) {
     const provider = await quotaService.setProviderFloatingVisibility(providerId, source.visible);
     const state = await getFloatingState();
     return {
-      ...state,
+      isOpen: state.isOpen,
+      providers: state.providers,
       provider: {
         providerId: provider.id,
         name: provider.name,

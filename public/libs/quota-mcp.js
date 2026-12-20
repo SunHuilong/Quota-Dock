@@ -1,6 +1,7 @@
 "use strict";
 
 const { meterRemainingPercent } = require("./quota-core.js");
+const { evaluateProviderAlerts, normalizeProviderAlertConfig } = require("./quota-alerts.js");
 
 const MCP_TOOL_NAMES = Object.freeze([
   "quota_overview",
@@ -18,7 +19,8 @@ const MCP_ERROR_CODES = Object.freeze([
   "refresh_failed",
   "not_checked",
   "stale",
-  "low_remaining"
+  "low_remaining",
+  "low_balance"
 ]);
 
 const DEFAULT_REMAINING_PERCENT_BELOW = 20;
@@ -31,12 +33,16 @@ const SAFE_ERROR_MESSAGES = Object.freeze({
   refresh_failed: "站点额度刷新失败",
   not_checked: "站点尚未完成额度查询",
   stale: "站点额度数据已过期",
-  low_remaining: "额度剩余比例低于阈值"
+  low_remaining: "额度剩余比例低于阈值",
+  low_balance: "账户余额低于告警阈值"
 });
 
 function finiteNumberOrNull(value) {
+  if (value === null || value === undefined || typeof value === "boolean") {
+    return null;
+  }
   const number = Number(value);
-  return value !== null && value !== undefined && Number.isFinite(number) ? number : null;
+  return Number.isFinite(number) ? number : null;
 }
 
 function isoDateOrNull(value) {
@@ -137,7 +143,7 @@ function isProviderStale(provider, staleAfterMinutes, nowMs) {
 
 function normalizeStaleAfterMinutes(value) {
   const number = value === undefined ? DEFAULT_STALE_AFTER_MINUTES : Number(value);
-  if (!Number.isFinite(number) || number <= 0 || number > 525600) {
+  if (typeof value === "boolean" || !Number.isFinite(number) || number <= 0 || number > 525600) {
     throw new TypeError("staleAfterMinutes 必须是 0 到 525600 之间的正数");
   }
   return number;
@@ -145,7 +151,7 @@ function normalizeStaleAfterMinutes(value) {
 
 function normalizeRemainingThreshold(value) {
   const number = value === undefined ? DEFAULT_REMAINING_PERCENT_BELOW : Number(value);
-  if (!Number.isFinite(number) || number < 0 || number > 100) {
+  if (typeof value === "boolean" || !Number.isFinite(number) || number < 0 || number > 100) {
     throw new TypeError("remainingPercentBelow 必须是 0 到 100 之间的数字");
   }
   return number;
@@ -153,9 +159,60 @@ function normalizeRemainingThreshold(value) {
 
 function normalizeHealthThresholds(input) {
   const source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const useProviderAlertRules =
+    source.useProviderAlertRules === undefined ? true : Boolean(source.useProviderAlertRules);
+  if (source.useProviderAlertRules !== undefined && typeof source.useProviderAlertRules !== "boolean") {
+    throw new TypeError("useProviderAlertRules 必须是布尔值");
+  }
   return {
     remainingPercentBelow: normalizeRemainingThreshold(source.remainingPercentBelow),
-    staleAfterMinutes: normalizeStaleAfterMinutes(source.staleAfterMinutes)
+    staleAfterMinutes: normalizeStaleAfterMinutes(source.staleAfterMinutes),
+    useProviderAlertRules
+  };
+}
+
+function projectAlertSummary(alert) {
+  const source = alert && typeof alert === "object" ? alert : {};
+  const code = MCP_ERROR_CODES.includes(source.code) ? source.code : "low_remaining";
+  const severity = source.severity === "critical" ? "critical" : "warning";
+  return {
+    code,
+    severity,
+    meterId: source.meterId ? String(source.meterId).trim() : null,
+    meterLabel: source.meterLabel ? String(source.meterLabel).trim() : null,
+    remaining: finiteNumberOrNull(source.remaining),
+    remainingPercent: finiteNumberOrNull(source.remainingPercent),
+    unit: source.unit ? normalizeUnit(source.unit) : null,
+    threshold: finiteNumberOrNull(source.threshold),
+    message: SAFE_ERROR_MESSAGES[code]
+  };
+}
+
+function resolveProviderAlerts(provider, options) {
+  const source = provider && typeof provider === "object" ? provider : {};
+  if (Array.isArray(source.alerts) && source.alerts.length > 0) {
+    const projected = source.alerts.map(projectAlertSummary);
+    const alertState =
+      source.alertState === "critical" || source.alertState === "warning"
+        ? source.alertState
+        : projected.some((item) => item.severity === "critical")
+          ? "critical"
+          : "warning";
+    return {
+      alertState,
+      activeAlertCount: projected.length,
+      alerts: projected
+    };
+  }
+
+  const evaluated = evaluateProviderAlerts(source, {
+    globalSettings: options && options.globalSettings,
+    nowMs: options && options.nowMs
+  });
+  return {
+    alertState: evaluated.alertState,
+    activeAlertCount: evaluated.activeAlertCount,
+    alerts: evaluated.alerts.map(projectAlertSummary)
   };
 }
 
@@ -166,6 +223,11 @@ function projectProviderSummary(provider, options) {
   const meters = providerMeters(source);
   const issueCode = providerIssueCode(source);
   const mode = source.mode === "official" ? "official" : "relay";
+  const credentialConfigured =
+    typeof source.credentialConfigured === "boolean"
+      ? source.credentialConfigured
+      : Boolean(source.hasApiKey);
+  const alertSummary = resolveProviderAlerts(source, settings);
 
   return {
     id: String(source.id || "").trim(),
@@ -173,11 +235,13 @@ function projectProviderSummary(provider, options) {
     mode,
     officialPresetId: mode === "official" ? String(source.officialPresetId || "").trim() || null : null,
     officialPresetName: mode === "official" ? String(source.officialPresetName || "").trim() || null : null,
-    credentialConfigured: Boolean(source.hasApiKey),
+    credentialConfigured,
     status: providerStatus(source),
     checkedAt: isoDateOrNull(source.lastCheckedAt),
     stale: isProviderStale(source, staleAfterMinutes, settings.nowMs),
     floatingVisible: source.showInFloatingWindow !== false,
+    alertState: alertSummary.alertState,
+    activeAlertCount: alertSummary.activeAlertCount,
     primaryMeter: primaryMeter(source, meters),
     error: issueCode ? safeError(issueCode) : null
   };
@@ -185,9 +249,11 @@ function projectProviderSummary(provider, options) {
 
 function projectProviderDetail(provider, options) {
   const summary = projectProviderSummary(provider, options);
+  const alertSummary = resolveProviderAlerts(provider, options);
   return {
     ...summary,
-    meters: providerMeters(provider)
+    meters: providerMeters(provider),
+    alerts: alertSummary.alerts
   };
 }
 
@@ -236,7 +302,8 @@ function createOverview(providers, options) {
   const projectedProviders = sourceProviders.map((provider) =>
     projectProviderSummary(provider, {
       nowMs: settings.nowMs,
-      staleAfterMinutes: settings.staleAfterMinutes
+      staleAfterMinutes: settings.staleAfterMinutes,
+      globalSettings: settings.globalSettings
     })
   );
 
@@ -252,18 +319,26 @@ function createOverview(providers, options) {
 
 function createHealthIssue(provider, code, details) {
   const extra = details || {};
+  const defaultSeverity =
+    code === "missing_credential" || code === "preset_unavailable" || code === "refresh_failed"
+      ? "error"
+      : "warning";
+  const severity = extra.severity === "error" || extra.severity === "warning"
+    ? extra.severity
+    : defaultSeverity;
+
   return {
     providerId: String(provider.id || "").trim(),
     providerName: String(provider.name || "未命名站点").trim() || "未命名站点",
     code,
-    severity:
-      code === "missing_credential" || code === "preset_unavailable" || code === "refresh_failed"
-        ? "error"
-        : "warning",
+    severity,
     message: SAFE_ERROR_MESSAGES[code],
     meterId: extra.meterId || null,
     meterLabel: extra.meterLabel || null,
-    remainingPercent: finiteNumberOrNull(extra.remainingPercent)
+    remainingPercent: finiteNumberOrNull(extra.remainingPercent),
+    remaining: finiteNumberOrNull(extra.remaining),
+    unit: extra.unit ? normalizeUnit(extra.unit) : null,
+    threshold: finiteNumberOrNull(extra.threshold)
   };
 }
 
@@ -285,15 +360,72 @@ function createHealthReport(providers, input, options) {
       issues.push(createHealthIssue(provider, "stale"));
     }
 
+    const emittedMeterKeys = new Set();
+    const alertConfig = normalizeProviderAlertConfig(provider && provider.alertConfig);
+    const useCustomRules = thresholds.useProviderAlertRules && alertConfig.enabled;
+
+    if (useCustomRules) {
+      const evaluated = evaluateProviderAlerts(provider, {
+        globalSettings: {
+          ...(settings.globalSettings || {}),
+          defaultRemainingPercentBelow: thresholds.remainingPercentBelow
+        },
+        nowMs
+      });
+
+      for (const alert of evaluated.alerts) {
+        if (alert.code !== "low_balance" && alert.code !== "low_remaining") {
+          continue;
+        }
+        const key = `${alert.meterId || ""}::${alert.code}`;
+        if (emittedMeterKeys.has(key)) {
+          continue;
+        }
+        emittedMeterKeys.add(key);
+        issues.push(
+          createHealthIssue(provider, alert.code, {
+            severity: alert.severity === "critical" ? "error" : "warning",
+            meterId: alert.meterId,
+            meterLabel: alert.meterLabel,
+            remainingPercent: alert.remainingPercent,
+            remaining: alert.remaining,
+            unit: alert.unit,
+            threshold: alert.threshold
+          })
+        );
+      }
+    }
+
+    // Fallback global percentage threshold for meters without explicit custom percent rules.
     for (const meter of providerMeters(provider)) {
+      const meterRule = useCustomRules ? alertConfig.meterRules[meter.id] : null;
+      const hasExplicitPercentRule = Boolean(
+        useCustomRules &&
+          ((meterRule &&
+            (meterRule.remainingPercentBelow !== null || meterRule.criticalPercentBelow !== null)) ||
+            alertConfig.defaultRule.remainingPercentBelow !== null ||
+            alertConfig.defaultRule.criticalPercentBelow !== null)
+      );
+      if (hasExplicitPercentRule) {
+        continue;
+      }
       if (meter.remainingPercent === null || meter.remainingPercent >= thresholds.remainingPercentBelow) {
         continue;
       }
+      const key = `${meter.id}::low_remaining`;
+      if (emittedMeterKeys.has(key)) {
+        continue;
+      }
+      emittedMeterKeys.add(key);
       issues.push(
         createHealthIssue(provider, "low_remaining", {
+          severity: meter.remainingPercent <= 0 ? "error" : "warning",
           meterId: meter.id,
           meterLabel: meter.label,
-          remainingPercent: meter.remainingPercent
+          remainingPercent: meter.remainingPercent,
+          remaining: meter.remaining,
+          unit: meter.unit,
+          threshold: thresholds.remainingPercentBelow
         })
       );
     }
@@ -308,7 +440,8 @@ function createHealthReport(providers, input, options) {
     providers: sourceProviders.map((provider) =>
       projectProviderSummary(provider, {
         nowMs,
-        staleAfterMinutes: thresholds.staleAfterMinutes
+        staleAfterMinutes: thresholds.staleAfterMinutes,
+        globalSettings: settings.globalSettings
       })
     )
   };
@@ -429,6 +562,7 @@ function createRefreshBatch(scope, taskResults, options) {
 
 module.exports = {
   MCP_TOOL_NAMES,
+  MCP_ERROR_CODES,
   DEFAULT_REMAINING_PERCENT_BELOW,
   DEFAULT_STALE_AFTER_MINUTES,
   DEFAULT_REFRESH_CONCURRENCY,

@@ -20,9 +20,28 @@ function rawAuthorizationHeaders(apiKey, extraHeaders) {
   };
 }
 
+function keyAuthorizationHeaders(apiKey, extraHeaders) {
+  return {
+    ...DEFAULT_HEADERS,
+    Authorization: `Key ${apiKey}`,
+    ...(extraHeaders || {})
+  };
+}
+
+function apiKeyHeaders(apiKey, extraHeaders, headerName = "x-api-key") {
+  return {
+    ...DEFAULT_HEADERS,
+    [headerName]: apiKey,
+    ...(extraHeaders || {})
+  };
+}
+
 function numberValue(value, label) {
   if (value === undefined || value === null || (typeof value === "string" && !value.trim())) {
     return null;
+  }
+  if (typeof value !== "number" && typeof value !== "string") {
+    throw new Error(`${label}不是有效数字`);
   }
   const number = Number(value);
   if (!Number.isFinite(number)) {
@@ -54,6 +73,9 @@ function normalizeResetAt(value) {
   if (value === undefined || value === null || value === "") {
     return null;
   }
+  if (typeof value !== "number" && typeof value !== "string") {
+    return null;
+  }
 
   const text = String(value).trim();
   if (!text) {
@@ -61,9 +83,15 @@ function normalizeResetAt(value) {
   }
 
   const numeric = Number(text);
-  const date = Number.isFinite(numeric)
-    ? new Date(Math.abs(numeric) < 1e12 ? numeric * 1000 : numeric)
-    : new Date(text);
+  if (Number.isFinite(numeric)) {
+    if (numeric <= 0) {
+      return null;
+    }
+    const date = new Date(Math.abs(numeric) < 1e12 ? numeric * 1000 : numeric);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+
+  const date = new Date(text);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
@@ -112,7 +140,8 @@ function singleBalanceSnapshot(response, options) {
         "balance",
         options.label || "可用余额",
         remaining * (options.multiplier || 1),
-        options.unit
+        options.unit,
+        options.extra
       )
     ]
   };
@@ -124,7 +153,7 @@ function simplePreset(definition) {
     async execute(context) {
       const response = await context.requestJson({
         url: definition.url,
-        method: "GET",
+        method: definition.method || "GET",
         headers: (definition.headers || bearerHeaders)(context.apiKey)
       });
       return definition.parse(response);
@@ -133,7 +162,9 @@ function simplePreset(definition) {
 }
 
 module.exports = {
+  apiKeyHeaders,
   bearerHeaders,
+  keyAuthorizationHeaders,
   rawAuthorizationHeaders,
   numberValue,
   firstValue,

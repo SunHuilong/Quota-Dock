@@ -20,15 +20,23 @@ export class RevisionDbMock {
     return `${generation}-mock-${this.sequence}`;
   }
 
-  async get(id) {
+  getSync(id) {
     const doc = this.docs.get(id);
     return doc && !doc._deleted ? clone(doc) : null;
   }
 
-  async allDocs(prefix) {
+  allDocsSync(prefix = "") {
     return [...this.docs.values()]
-      .filter((doc) => doc._id.startsWith(prefix) && !doc._deleted)
+      .filter((doc) => (!prefix || doc._id.startsWith(prefix)) && !doc._deleted)
       .map(clone);
+  }
+
+  async get(id) {
+    return this.getSync(id);
+  }
+
+  async allDocs(prefix) {
+    return this.allDocsSync(prefix);
   }
 
   async put(doc) {
@@ -91,7 +99,7 @@ export class CryptoStorageMock {
   }
 
   setItem(key, value) {
-    this.values.set(key, value);
+    this.values.set(key, clone(value));
   }
 
   async removeItem(key) {
@@ -99,10 +107,24 @@ export class CryptoStorageMock {
   }
 }
 
-export function createUtoolsMock(database = new RevisionDbMock(), storage = new CryptoStorageMock()) {
+export function createUtoolsMock(database = new RevisionDbMock(), storage = new CryptoStorageMock(), extra = {}) {
   const registeredTools = new Map();
+  const dynamicFeatures = new Map();
+  const notifications = [];
+  const redirects = [];
+  const sentToParent = [];
+  const schedules = new Map();
+  const hooks = {
+    onMainPush: null,
+    onPluginEnter: null,
+    onDbPull: null,
+    onScheduleTrigger: null
+  };
+
   return {
     db: {
+      get: database.getSync.bind(database),
+      allDocs: database.allDocsSync.bind(database),
       promises: {
         get: database.get.bind(database),
         put: database.put.bind(database),
@@ -117,32 +139,83 @@ export function createUtoolsMock(database = new RevisionDbMock(), storage = new 
     registerTool(name, handler) {
       registeredTools.set(name, handler);
     },
+    showNotification(body, clickFeatureCode) {
+      notifications.push({ body, clickFeatureCode });
+    },
+    redirect(label, payload) {
+      redirects.push({ label, payload });
+      return true;
+    },
+    sendToParent(channel, ...args) {
+      sentToParent.push({ channel, args });
+    },
+    getFeatures(codes) {
+      const list = [...dynamicFeatures.values()].map(clone);
+      if (Array.isArray(codes)) {
+        const set = new Set(codes);
+        return list.filter((feature) => set.has(feature.code));
+      }
+      return list;
+    },
+    setFeature(feature) {
+      dynamicFeatures.set(feature.code, clone(feature));
+    },
+    removeFeature(code) {
+      return dynamicFeatures.delete(code);
+    },
+    onMainPush(callback, onSelect) {
+      hooks.onMainPush = { callback, onSelect };
+    },
+    onPluginEnter(callback) {
+      hooks.onPluginEnter = callback;
+    },
+    onDbPull(callback) {
+      hooks.onDbPull = callback;
+    },
+    onScheduleTrigger(callback) {
+      hooks.onScheduleTrigger = callback;
+    },
+    async requestSchedule(schedule) {
+      schedules.set(schedule.code, clone(schedule));
+    },
+    getSchedules() {
+      return [...schedules.values()].map(clone);
+    },
+    removeSchedule(code) {
+      schedules.delete(code);
+    },
+    setSubInput() {
+      return true;
+    },
+    removeSubInput() {
+      return true;
+    },
+    setSubInputValue() {
+      return true;
+    },
+    outPlugin() {},
     registeredTools,
+    dynamicFeatures,
+    notifications,
+    redirects,
+    sentToParent,
+    schedules,
+    hooks,
     database,
-    storage
+    storage,
+    ...extra
   };
 }
 
 export function relayInput(overrides = {}) {
   return {
     mode: "relay",
+    relayPresetId: "sub2api",
     name: "Relay One",
     baseUrl: "https://relay.example.com",
     apiKey: "sk-test",
-    requestPath: "/v1/usage",
-    requestMethod: "GET",
-    authPlacement: "header",
-    requestHeaders: '{"Authorization":"Bearer {{token}}","Accept":"application/json"}',
-    requestBody: "",
-    jsonPaths: {
-      balance: "data.balance",
-      used: "data.used",
-      limit: "data.limit",
-      resetAt: "",
-      unit: "data.unit"
-    },
     manualLimit: null,
-    defaultUnit: "USD",
+    currencyOverride: "",
     priceMultiplier: 1,
     refreshIntervalMinutes: 30,
     ...overrides
@@ -166,6 +239,9 @@ export function projectedMeter(overrides = {}) {
 }
 
 export function projectedProvider(overrides = {}) {
+  const hasApiKey = Object.prototype.hasOwnProperty.call(overrides, "hasApiKey")
+    ? overrides.hasApiKey
+    : true;
   return {
     id: "provider-1",
     mode: "relay",
@@ -174,26 +250,45 @@ export function projectedProvider(overrides = {}) {
     officialPresetName: null,
     officialPresetAvailable: true,
     officialPresetUnavailableReason: null,
+    relayPresetId: "sub2api",
+    relayPresetName: "Sub2API",
+    relayPresetAvailable: true,
+    relayPresetUnavailableReason: null,
     baseUrl: "https://secret.example.com",
-    requestPath: "/private/quota",
-    requestMethod: "GET",
-    authPlacement: "header",
-    requestHeaders: '{"Authorization":"Bearer sk-secret"}',
-    requestBody: '{"token":"sk-secret"}',
-    jsonPaths: { balance: "raw.private.balance", used: "", limit: "", resetAt: "", unit: "" },
     manualLimit: null,
     currencyOverride: "",
     defaultUnit: "USD",
     priceMultiplier: 1,
     refreshIntervalMinutes: 30,
     showInFloatingWindow: true,
+    sortOrder: null,
+    group: "",
+    alertConfig: {
+      enabled: false,
+      notify: true,
+      cooldownMinutes: null,
+      alertOnError: false,
+      defaultRule: {
+        remainingPercentBelow: null,
+        remainingBelow: null,
+        criticalPercentBelow: null,
+        criticalRemainingBelow: null
+      },
+      meterRules: {}
+    },
     snapshot: { primaryMeterId: "balance", meters: [projectedMeter()] },
     status: "ok",
     lastCheckedAt: "2026-08-16T01:00:00.000Z",
     lastError: "",
     createdAt: "2026-08-01T00:00:00.000Z",
     updatedAt: "2026-08-16T01:00:00.000Z",
-    hasApiKey: true,
+    hasApiKey,
+    hasSecondaryCredential: false,
+    credentialConfigured: hasApiKey,
+    alerts: [],
+    alertState: "none",
+    activeAlertCount: 0,
+    usageTrend: null,
     ...overrides
   };
 }

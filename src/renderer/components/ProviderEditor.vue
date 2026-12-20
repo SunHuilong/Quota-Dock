@@ -1,175 +1,378 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Eye,
   EyeOff,
-  Info,
   Loader2,
   Plus,
   Save,
+  Search,
   Send,
   X
 } from "@lucide/vue";
-import { computed, reactive, ref } from "vue";
-import { getQuotaBridge } from "../../shared/bridge";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { createDefaultMeterAlertThreshold, createDefaultProviderAlertConfig, getQuotaBridge } from "../../shared/bridge";
 import {
-  formatMeterValue,
-  formatQuotaValue,
-  meterProgress,
+  formatDateTime,
+  formatMeterUsage,
+  formatMeterValueWithUnit,
+  formatResetCountdown,
+  meterAlertSeverity,
   meterRemainingPercent
 } from "../../shared/format";
 import type {
-  AuthPlacement,
-  JsonPathKey,
-  JsonPathMap,
+  MeterAlertThreshold,
   OfficialProviderInput,
   OfficialProviderPresetSummary,
+  ProviderAlertConfig,
   ProviderInput,
   ProviderMode,
   QuotaMeter,
   QuotaProvider,
   QuotaSnapshot,
   RelayProviderInput,
-  RequestMethod
+  RelayProviderPresetSummary
 } from "../../shared/types";
 
-interface JsonLeaf {
-  path: string;
-  value: unknown;
-  preview: string;
+interface EditableThreshold {
+  remainingBelow: number | "";
+  criticalRemainingBelow: number | "";
+  remainingPercentBelow: number | "";
+  criticalPercentBelow: number | "";
 }
 
 const props = defineProps<{
   officialPresets: OfficialProviderPresetSummary[];
+  relayPresets: RelayProviderPresetSummary[];
 }>();
 
 const emit = defineEmits<{
   saved: [provider: QuotaProvider];
+  openChange: [isOpen: boolean];
 }>();
 
-const DEFAULT_REQUEST_PATH = "/v1/usage";
-const DEFAULT_UNIT = "USD";
-const DEFAULT_HEADER_HEADERS = `{
-  "Authorization": "Bearer {{token}}",
-  "Accept": "application/json"
-}`;
-const DEFAULT_BODY_HEADERS = `{
-  "Accept": "application/json",
-  "Content-Type": "application/json"
-}`;
-const DEFAULT_BODY_TEMPLATE = `{
-  "token": "{{token}}"
-}`;
-const JSON_PATH_KEYS: JsonPathKey[] = ["balance", "used", "limit", "resetAt", "unit"];
-const JSON_PATH_LABELS: Record<JsonPathKey, string> = {
-  balance: "余额",
-  used: "已用余额",
-  limit: "总额度",
-  resetAt: "重置时间",
-  unit: "单位"
-};
+const COOLDOWN_CHOICES = [
+  { label: "沿用全局默认", value: "" },
+  { label: "1 小时", value: 60 },
+  { label: "4 小时", value: 240 },
+  { label: "12 小时", value: 720 },
+  { label: "24 小时", value: 1440 }
+] as const;
 
 const bridge = getQuotaBridge();
 const isOpen = ref(false);
 const saving = ref(false);
 const showApiKey = ref(false);
+const showSecondaryCredential = ref(false);
 const errorMessage = ref("");
 const isOptionalSettingsOpen = ref(false);
-const isJsonPreviewOpen = ref(false);
+const isAlertConfigOpen = ref(false);
 const testingRequest = ref(false);
-const testResponse = ref<unknown | null>(null);
 const testSnapshot = ref<QuotaSnapshot | null>(null);
 const testMessage = ref("");
-const selectedJsonLeaf = ref<JsonLeaf | null>(null);
+const presetSearch = ref("");
+const presetListContainer = ref<HTMLElement | null>(null);
+const editingMeters = ref<QuotaMeter[]>([]);
+const initialRelayPresetId = ref("");
+const initialBaseUrl = ref("");
+const initialAllowInsecureHttp = ref(false);
 
-function createEmptyJsonPaths(): JsonPathMap {
-  return { balance: "", used: "", limit: "", resetAt: "", unit: "" };
+function createEmptyEditableThreshold(): EditableThreshold {
+  return {
+    remainingBelow: "",
+    criticalRemainingBelow: "",
+    remainingPercentBelow: "",
+    criticalPercentBelow: ""
+  };
+}
+
+function toEditableThreshold(rule?: MeterAlertThreshold | null): EditableThreshold {
+  return {
+    remainingBelow: rule?.remainingBelow ?? "",
+    criticalRemainingBelow: rule?.criticalRemainingBelow ?? "",
+    remainingPercentBelow: rule?.remainingPercentBelow ?? "",
+    criticalPercentBelow: rule?.criticalPercentBelow ?? ""
+  };
+}
+
+function toNumberOrNull(value: number | "" | null | undefined): number | null {
+  if (value === "" || value === null || value === undefined) {
+    return null;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function fromEditableThreshold(editable: EditableThreshold): MeterAlertThreshold {
+  return {
+    remainingBelow: toNumberOrNull(editable.remainingBelow),
+    criticalRemainingBelow: toNumberOrNull(editable.criticalRemainingBelow),
+    remainingPercentBelow: toNumberOrNull(editable.remainingPercentBelow),
+    criticalPercentBelow: toNumberOrNull(editable.criticalPercentBelow)
+  };
+}
+
+function hasAnyEditableThreshold(rule: MeterAlertThreshold): boolean {
+  return (
+    rule.remainingBelow !== null ||
+    rule.criticalRemainingBelow !== null ||
+    rule.remainingPercentBelow !== null ||
+    rule.criticalPercentBelow !== null
+  );
+}
+
+function isLoopbackHostname(rawHostname: string): boolean {
+  const host = String(rawHostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+  if (!host) {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "[::1]" || host === "::1") {
+    return true;
+  }
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) {
+    return host
+      .split(".")
+      .map(Number)
+      .every((octet) => octet >= 0 && octet <= 255);
+  }
+  return false;
+}
+
+function isNonLocalHttpUrlValue(rawValue: string): boolean {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" && Boolean(parsed.hostname) && !isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeComparableBaseUrl(rawValue: string): string {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return trimmed.replace(/\/+$/, "");
+    }
+    parsed.hash = "";
+    parsed.search = "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+function normalizeStrictRelayBaseUrl(rawValue: string, allowInsecureHttp = false): string {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed) {
+    throw new Error("请填写站点地址");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("站点地址格式不正确");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("站点地址仅支持 http 或 https");
+  }
+  if (!parsed.hostname) {
+    throw new Error("站点地址缺少域名");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("站点地址不能包含用户名或密码");
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname) && !allowInsecureHttp) {
+    throw new Error("非本机站点默认要求使用 HTTPS；如确需访问局域网 HTTP 服务，请在可选设置中开启「允许非本机 HTTP」");
+  }
+  parsed.hash = "";
+  parsed.search = "";
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 const form = reactive({
   id: "",
-  mode: "relay" as ProviderMode,
+  mode: "official" as ProviderMode,
   name: "",
   officialPresetId: "",
+  relayPresetId: "",
   baseUrl: "",
+  allowInsecureHttp: false,
   apiKey: "",
-  requestPath: DEFAULT_REQUEST_PATH,
-  requestMethod: "GET" as RequestMethod,
-  authPlacement: "header" as AuthPlacement,
-  requestHeaders: DEFAULT_HEADER_HEADERS,
-  requestBody: "",
-  jsonPaths: createEmptyJsonPaths(),
+  secondaryCredential: "",
+  clearSecondaryCredential: false,
+  hasSecondaryCredential: false,
   manualLimit: "" as number | "",
   currencyOverride: "",
-  defaultUnit: DEFAULT_UNIT,
   priceMultiplier: 1,
   refreshIntervalMinutes: 30
+});
+
+const alertForm = reactive({
+  enabled: false,
+  notify: true,
+  cooldownMinutes: "" as number | "",
+  alertOnError: false,
+  defaultRule: createEmptyEditableThreshold(),
+  meterRules: {} as Record<string, EditableThreshold>
 });
 
 const isEditing = computed(() => Boolean(form.id));
 const selectedOfficialPreset = computed(
   () => props.officialPresets.find((preset) => preset.id === form.officialPresetId) || null
 );
+const selectedRelayPreset = computed(
+  () => props.relayPresets.find((preset) => preset.id === form.relayPresetId) || null
+);
+const activePreset = computed(() =>
+  form.mode === "official" ? selectedOfficialPreset.value : selectedRelayPreset.value
+);
+const secondarySpec = computed(() => activePreset.value?.secondaryCredential || null);
+
+const isLegacyRelayMigration = computed(
+  () => isEditing.value && form.mode === "relay" && !initialRelayPresetId.value
+);
+
+const isNonLocalHttpUrl = computed(
+  () => form.mode === "relay" && isNonLocalHttpUrlValue(form.baseUrl)
+);
+
+const isLegacyInsecureHttpOptInRequired = computed(
+  () =>
+    isEditing.value &&
+    form.mode === "relay" &&
+    Boolean(initialRelayPresetId.value) &&
+    isNonLocalHttpUrlValue(initialBaseUrl.value) &&
+    !initialAllowInsecureHttp.value
+);
+
+const isRelayTargetChanged = computed(() => {
+  if (!isEditing.value || form.mode !== "relay") {
+    return false;
+  }
+  if (!initialRelayPresetId.value || isLegacyInsecureHttpOptInRequired.value) {
+    return true;
+  }
+  return (
+    form.relayPresetId !== initialRelayPresetId.value ||
+    normalizeComparableBaseUrl(form.baseUrl) !== initialBaseUrl.value
+  );
+});
+
+const isCredentialRequired = computed(() => !isEditing.value || isRelayTargetChanged.value);
+
+const isSecondaryRequired = computed(() => {
+  if (!secondarySpec.value?.required) {
+    return false;
+  }
+  if (!isEditing.value || isRelayTargetChanged.value) {
+    return true;
+  }
+  return !form.hasSecondaryCredential || form.clearSecondaryCredential;
+});
+
+const canClearSavedSecondary = computed(
+  () =>
+    isEditing.value &&
+    !isRelayTargetChanged.value &&
+    form.hasSecondaryCredential &&
+    Boolean(secondarySpec.value) &&
+    !secondarySpec.value?.required
+);
+
+const filteredOfficialPresets = computed(() => {
+  const query = presetSearch.value.trim().toLowerCase();
+  if (!query) {
+    return props.officialPresets;
+  }
+  return props.officialPresets.filter((preset) => {
+    const haystack = `${preset.name} ${preset.id} ${preset.categoryLabel} ${preset.defaultUnit}`.toLowerCase();
+    return haystack.includes(query);
+  });
+});
+
 const officialPresetGroups = computed(() => {
   const groups = new Map<string, OfficialProviderPresetSummary[]>();
-  for (const preset of props.officialPresets) {
+  for (const preset of filteredOfficialPresets.value) {
     const items = groups.get(preset.categoryLabel) || [];
     items.push(preset);
     groups.set(preset.categoryLabel, items);
   }
   return [...groups.entries()].map(([label, items]) => ({ label, items }));
 });
-const jsonLeaves = computed(() => (testResponse.value === null ? [] : flattenJson(testResponse.value)));
-const testJsonText = computed(() =>
-  testResponse.value === null ? "" : JSON.stringify(testResponse.value, null, 2)
-);
 
 function resetTestResult() {
-  testResponse.value = null;
   testSnapshot.value = null;
   testMessage.value = "";
-  selectedJsonLeaf.value = null;
 }
 
-function defaultHeadersForAuth(authPlacement: AuthPlacement) {
-  return authPlacement === "body" ? DEFAULT_BODY_HEADERS : DEFAULT_HEADER_HEADERS;
+function resetAlertForm(config?: ProviderAlertConfig | null, meters: QuotaMeter[] = []) {
+  const base = config || createDefaultProviderAlertConfig();
+  alertForm.enabled = Boolean(base.enabled);
+  alertForm.notify = base.notify !== false;
+  alertForm.cooldownMinutes = base.cooldownMinutes ?? "";
+  alertForm.alertOnError = Boolean(base.alertOnError);
+  Object.assign(alertForm.defaultRule, toEditableThreshold(base.defaultRule || createDefaultMeterAlertThreshold()));
+
+  for (const key of Object.keys(alertForm.meterRules)) {
+    delete alertForm.meterRules[key];
+  }
+  for (const meter of meters) {
+    alertForm.meterRules[meter.id] = toEditableThreshold(base.meterRules?.[meter.id]);
+  }
 }
 
-function defaultBodyForAuth(authPlacement: AuthPlacement) {
-  return authPlacement === "body" ? DEFAULT_BODY_TEMPLATE : "";
-}
-
-function resetForm(mode: ProviderMode = "relay") {
-  isJsonPreviewOpen.value = false;
+function resetForm(mode: ProviderMode = "official") {
   isOptionalSettingsOpen.value = false;
+  isAlertConfigOpen.value = false;
+  presetSearch.value = "";
+  editingMeters.value = [];
+  initialRelayPresetId.value = "";
+  initialBaseUrl.value = "";
+  initialAllowInsecureHttp.value = false;
   form.id = "";
   form.mode = mode;
   form.name = "";
   form.officialPresetId = mode === "official" ? props.officialPresets[0]?.id || "" : "";
+  form.relayPresetId = mode === "relay" ? props.relayPresets[0]?.id || "" : "";
   form.baseUrl = "";
+  form.allowInsecureHttp = false;
   form.apiKey = "";
-  form.requestPath = DEFAULT_REQUEST_PATH;
-  form.requestMethod = "GET";
-  form.authPlacement = "header";
-  form.requestHeaders = DEFAULT_HEADER_HEADERS;
-  form.requestBody = "";
-  Object.assign(form.jsonPaths, createEmptyJsonPaths());
-  form.defaultUnit = DEFAULT_UNIT;
+  form.secondaryCredential = "";
+  form.clearSecondaryCredential = false;
+  form.hasSecondaryCredential = false;
   form.priceMultiplier = 1;
   form.manualLimit = "";
   form.currencyOverride = "";
   form.refreshIntervalMinutes = 30;
   showApiKey.value = false;
+  showSecondaryCredential.value = false;
   errorMessage.value = "";
+  resetAlertForm();
   resetTestResult();
 }
 
 function openCreate() {
   resetForm("official");
   isOpen.value = true;
+  emit("openChange", true);
 }
 
 function switchCreateMode(mode: ProviderMode) {
@@ -183,38 +386,55 @@ function close() {
     return;
   }
   isOpen.value = false;
+  emit("openChange", false);
   resetForm();
 }
 
 function edit(provider: QuotaProvider) {
-  if (!provider.officialPresetAvailable) return;
-  isJsonPreviewOpen.value = false;
+  if (provider.mode === "official" && !provider.officialPresetAvailable) return;
+  isOptionalSettingsOpen.value = false;
+  isAlertConfigOpen.value = Boolean(provider.alertConfig?.enabled);
+  presetSearch.value = "";
+  const meters = provider.snapshot?.meters || [];
+  editingMeters.value = meters;
+  initialRelayPresetId.value = provider.mode === "relay" ? provider.relayPresetId || "" : "";
+  initialBaseUrl.value = provider.mode === "relay" ? normalizeComparableBaseUrl(provider.baseUrl) : "";
+  initialAllowInsecureHttp.value = provider.mode === "relay" ? Boolean(provider.allowInsecureHttp) : false;
   form.id = provider.id;
   form.mode = provider.mode;
   form.name = provider.name;
   form.officialPresetId = provider.officialPresetId || "";
+  form.relayPresetId =
+    provider.mode === "relay"
+      ? provider.relayPresetId || props.relayPresets[0]?.id || ""
+      : "";
   form.baseUrl = provider.baseUrl;
+  form.allowInsecureHttp = provider.mode === "relay" ? Boolean(provider.allowInsecureHttp) : false;
   form.apiKey = "";
-  form.requestPath = provider.requestPath || DEFAULT_REQUEST_PATH;
-  form.requestMethod = provider.requestMethod || "GET";
-  form.authPlacement = provider.authPlacement || "header";
-  form.requestHeaders = provider.requestHeaders || defaultHeadersForAuth(form.authPlacement);
-  form.requestBody = provider.requestBody;
-  Object.assign(form.jsonPaths, createEmptyJsonPaths(), provider.jsonPaths || {});
+  form.secondaryCredential = "";
+  form.clearSecondaryCredential = false;
+  form.hasSecondaryCredential = Boolean(provider.hasSecondaryCredential);
   form.manualLimit = provider.manualLimit ?? "";
   form.currencyOverride = provider.currencyOverride || "";
-  form.defaultUnit = provider.defaultUnit || DEFAULT_UNIT;
   form.priceMultiplier = provider.priceMultiplier ?? 1;
   form.refreshIntervalMinutes = provider.refreshIntervalMinutes;
   showApiKey.value = false;
+  showSecondaryCredential.value = false;
   errorMessage.value = "";
+  resetAlertForm(provider.alertConfig, meters);
   resetTestResult();
   isOpen.value = true;
+  emit("openChange", true);
+  void nextTick(() => {
+    const activeEl = presetListContainer.value?.querySelector<HTMLElement>(".preset-option.active");
+    activeEl?.scrollIntoView({ block: "nearest" });
+  });
 }
 
 function closeIfEditing(providerId: string) {
   if (form.id === providerId) {
     isOpen.value = false;
+    emit("openChange", false);
     resetForm();
   }
 }
@@ -224,31 +444,48 @@ function selectOfficialPreset(presetId: string) {
     form.officialPresetId = presetId;
     form.manualLimit = "";
     form.currencyOverride = "";
+    form.secondaryCredential = "";
+    form.clearSecondaryCredential = false;
+    showSecondaryCredential.value = false;
     resetTestResult();
   }
 }
 
-function setRequestMethod(method: RequestMethod) {
-  form.requestMethod = method;
-  if (method === "GET" && form.authPlacement === "body") {
-    form.authPlacement = "header";
-    form.requestHeaders = defaultHeadersForAuth("header");
-    form.requestBody = "";
+function selectRelayPreset(presetId: string) {
+  if (form.relayPresetId !== presetId) {
+    form.relayPresetId = presetId;
+    form.secondaryCredential = "";
+    form.clearSecondaryCredential = false;
+    showSecondaryCredential.value = false;
+    resetTestResult();
   }
-  if (method === "POST" && !form.requestBody) {
-    form.requestBody = defaultBodyForAuth(form.authPlacement);
-  }
+}
+
+function handleRelayBaseUrlInput() {
   resetTestResult();
 }
 
-function setAuthPlacement(authPlacement: AuthPlacement) {
-  form.authPlacement = authPlacement;
-  if (authPlacement === "body") {
-    form.requestMethod = "POST";
-  }
-  form.requestHeaders = defaultHeadersForAuth(authPlacement);
-  form.requestBody = defaultBodyForAuth(authPlacement);
+function toggleAllowInsecureHttp() {
+  form.allowInsecureHttp = !form.allowInsecureHttp;
   resetTestResult();
+}
+
+function buildAlertConfig(): ProviderAlertConfig {
+  const meterRules: Record<string, MeterAlertThreshold> = {};
+  for (const [meterId, editable] of Object.entries(alertForm.meterRules)) {
+    const converted = fromEditableThreshold(editable);
+    if (hasAnyEditableThreshold(converted)) {
+      meterRules[meterId] = converted;
+    }
+  }
+  return {
+    enabled: alertForm.enabled,
+    notify: alertForm.notify,
+    cooldownMinutes: toNumberOrNull(alertForm.cooldownMinutes),
+    alertOnError: alertForm.alertOnError,
+    defaultRule: fromEditableThreshold(alertForm.defaultRule),
+    meterRules
+  };
 }
 
 function buildProviderInput(): ProviderInput {
@@ -256,8 +493,13 @@ function buildProviderInput(): ProviderInput {
     id: form.id || undefined,
     name: form.name,
     apiKey: form.apiKey,
+    secondaryCredential:
+      form.clearSecondaryCredential && !isRelayTargetChanged.value ? "" : form.secondaryCredential,
+    clearSecondaryCredential:
+      form.clearSecondaryCredential && !isRelayTargetChanged.value ? true : undefined,
     manualLimit: form.manualLimit === "" ? null : form.manualLimit,
-    refreshIntervalMinutes: form.refreshIntervalMinutes
+    refreshIntervalMinutes: form.refreshIntervalMinutes,
+    alertConfig: buildAlertConfig()
   };
 
   if (form.mode === "official") {
@@ -272,93 +514,12 @@ function buildProviderInput(): ProviderInput {
   return {
     ...common,
     mode: "relay",
+    relayPresetId: form.relayPresetId,
     baseUrl: form.baseUrl,
-    requestPath: form.requestPath,
-    requestMethod: form.requestMethod,
-    authPlacement: form.authPlacement,
-    requestHeaders: form.requestHeaders,
-    requestBody: form.requestBody,
-    jsonPaths: { ...form.jsonPaths },
-    defaultUnit: form.defaultUnit,
+    allowInsecureHttp: form.allowInsecureHttp,
+    currencyOverride: form.currencyOverride,
     priceMultiplier: form.priceMultiplier
   } satisfies RelayProviderInput;
-}
-
-function isJsonPathRequired(key: JsonPathKey) {
-  const hasManualLimit = form.manualLimit !== "";
-  if (key === "balance") {
-    return (!form.jsonPaths.limit && !hasManualLimit) || !form.jsonPaths.used;
-  }
-  if (key === "limit") {
-    return !form.jsonPaths.balance && !hasManualLimit;
-  }
-  return key === "used" && !form.jsonPaths.balance;
-}
-
-function formatJsonPreview(value: unknown) {
-  const raw = typeof value === "string" ? value : JSON.stringify(value);
-  const text = raw === undefined ? String(value) : raw;
-  return text.length > 120 ? `${text.slice(0, 120)}...` : text;
-}
-
-function appendJsonPath(parentPath: string, segment: string | number) {
-  if (typeof segment === "number") {
-    return `${parentPath}[${segment}]`;
-  }
-  if (/^[A-Za-z_$][\w$]*$/.test(segment)) {
-    return parentPath ? `${parentPath}.${segment}` : segment;
-  }
-  return `${parentPath}[${JSON.stringify(segment)}]`;
-}
-
-function flattenJson(value: unknown, path = ""): JsonLeaf[] {
-  if (Array.isArray(value)) {
-    return value.length
-      ? value.flatMap((item, index) => flattenJson(item, appendJsonPath(path, index)))
-      : [{ path: path || "$", value, preview: "[]" }];
-  }
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value);
-    return entries.length
-      ? entries.flatMap(([key, item]) => flattenJson(item, appendJsonPath(path, key)))
-      : [{ path: path || "$", value, preview: "{}" }];
-  }
-  return [{ path: path || "$", value, preview: formatJsonPreview(value) }];
-}
-
-function getJsonPathPreview(key: JsonPathKey) {
-  return jsonLeaves.value.find((leaf) => leaf.path === form.jsonPaths[key])?.preview || "--";
-}
-
-function updateManualLimit(event: Event) {
-  const value = (event.target as HTMLInputElement).value;
-  form.manualLimit = value === "" ? "" : Number(value);
-  if (value !== "") {
-    form.jsonPaths.limit = "";
-  }
-}
-
-function setSelectedPath(target: JsonPathKey) {
-  if (!selectedJsonLeaf.value) {
-    return;
-  }
-  if (target === "limit") {
-    form.manualLimit = "";
-  }
-  if (target === "unit") {
-    const unit = String(selectedJsonLeaf.value.value ?? "").trim();
-    if (unit) {
-      form.defaultUnit = unit;
-    }
-  }
-  form.jsonPaths[target] = selectedJsonLeaf.value.path;
-}
-
-function meterUsageText(meter: QuotaMeter) {
-  if (meter.limit !== null && meter.used !== null) {
-    return `已用 ${formatQuotaValue(meter.used)} / ${formatQuotaValue(meter.limit)}`;
-  }
-  return meter.used !== null && meter.remaining === null ? `已用 ${formatQuotaValue(meter.used)}` : "";
 }
 
 function setError(error: unknown, fallback: string) {
@@ -371,6 +532,7 @@ async function saveProvider() {
   try {
     const savedProvider = await bridge.saveProvider(buildProviderInput());
     isOpen.value = false;
+    emit("openChange", false);
     resetForm();
     emit("saved", savedProvider);
   } catch (error) {
@@ -384,26 +546,55 @@ async function sendTestRequest() {
   testingRequest.value = true;
   errorMessage.value = "";
   testMessage.value = "";
-  selectedJsonLeaf.value = null;
   try {
     const input = buildProviderInput();
     if (input.mode === "official") {
-      testResponse.value = null;
       testSnapshot.value = await bridge.testOfficialProvider(input);
       testMessage.value = "额度查询成功";
     } else {
-      testSnapshot.value = null;
-      testResponse.value = await bridge.testProviderRequest(input);
-      testMessage.value = "已获取 JSON 响应";
+      const normalizedBaseUrl = normalizeStrictRelayBaseUrl(input.baseUrl, Boolean(input.allowInsecureHttp));
+      if (!input.relayPresetId) {
+        throw new Error("请选择中转站类型");
+      }
+      testSnapshot.value = await bridge.testRelayProvider({
+        ...input,
+        baseUrl: normalizedBaseUrl,
+        confirmedTarget: `relay:${input.relayPresetId}:${normalizedBaseUrl}`
+      });
+      testMessage.value = "额度查询成功";
     }
   } catch (error) {
-    testResponse.value = null;
     testSnapshot.value = null;
-    setError(error, "发送失败");
+    setError(error, "测试失败");
   } finally {
     testingRequest.value = false;
   }
 }
+
+function handleClearSecondaryChange() {
+  if (form.clearSecondaryCredential) {
+    form.secondaryCredential = "";
+  }
+}
+
+function testMeterBarClass(meter: QuotaMeter) {
+  const sev = meterAlertSeverity(meter);
+  return sev === "critical" ? "bar-critical" : sev === "warning" ? "bar-warning" : "";
+}
+
+function handleKeyDown(event: KeyboardEvent) {
+  if (event.key === "Escape" && isOpen.value) {
+    close();
+  }
+}
+
+onMounted(() => {
+  document.addEventListener("keydown", handleKeyDown);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("keydown", handleKeyDown);
+});
 
 defineExpose({ openCreate, edit, closeIfEditing });
 </script>
@@ -419,17 +610,17 @@ defineExpose({ openCreate, edit, closeIfEditing });
           aria-labelledby="provider-modal-title"
           @submit.prevent="saveProvider"
         >
-          <div class="provider-modal-scroll">
-            <div class="modal-heading">
-              <div>
-                <p class="eyebrow">{{ form.mode === "official" ? "Preset Provider" : "Relay Provider" }}</p>
-                <h2 id="provider-modal-title">{{ isEditing ? "编辑站点" : "添加站点" }}</h2>
-              </div>
-              <button class="icon-button" type="button" title="关闭" aria-label="关闭" @click="close">
-                <X :size="18" />
-              </button>
+          <div class="modal-heading">
+            <div>
+              <p class="eyebrow">{{ form.mode === "official" ? "Official Preset" : "Relay Gateway" }}</p>
+              <h2 id="provider-modal-title">{{ isEditing ? "编辑站点" : "添加站点" }}</h2>
             </div>
+            <button class="icon-button" type="button" title="关闭" aria-label="关闭" @click="close">
+              <X :size="18" />
+            </button>
+          </div>
 
+          <div class="provider-modal-scroll">
             <div class="segmented-control create-mode-tabs" role="tablist" aria-label="站点类型">
               <button
                 v-for="mode in (['official', 'relay'] as const)"
@@ -442,21 +633,43 @@ defineExpose({ openCreate, edit, closeIfEditing });
                 :disabled="isEditing"
                 @click="switchCreateMode(mode)"
               >
-                {{ mode === "official" ? "官方" : "专业模式" }}
+                {{ mode === "official" ? "官方" : "中转站" }}
               </button>
             </div>
 
             <section v-if="form.mode === 'official'" class="official-preset-picker" aria-labelledby="official-preset-label">
-              <div class="official-preset-head"><span id="official-preset-label">提供商</span></div>
-              <div class="official-preset-groups" role="radiogroup" aria-labelledby="official-preset-label">
-                <div v-if="form.officialPresetId && !selectedOfficialPreset" class="preset-option-list">
-                  <button class="preset-option active" type="button" role="radio" aria-checked="true" disabled>
-                    <span>预设不可用</span>
-                    <AlertTriangle :size="15" />
-                  </button>
+              <div class="official-preset-head">
+                <span id="official-preset-label">提供商</span>
+                <span class="official-preset-count">
+                  {{ presetSearch.trim() ? `匹配 ${filteredOfficialPresets.length} / ${officialPresets.length}` : `${officialPresets.length} 个平台` }}
+                </span>
+              </div>
+              <div v-if="!isEditing && officialPresets.length > 6" class="preset-search-row">
+                <div class="preset-search-input">
+                  <Search :size="14" />
+                  <input
+                    v-model="presetSearch"
+                    type="search"
+                    autocomplete="off"
+                    placeholder="搜索平台名称、ID 或单位（如 DeepSeek、xAI、GLM、USD）"
+                    aria-label="筛选官方平台"
+                  />
                 </div>
+              </div>
+              <div ref="presetListContainer" class="official-preset-groups" role="radiogroup" aria-labelledby="official-preset-label">
+                <div v-if="form.officialPresetId && !selectedOfficialPreset" class="preset-group">
+                  <div class="preset-option-list">
+                    <button class="preset-option active" type="button" role="radio" aria-checked="true" disabled>
+                      <span>预设不可用</span>
+                      <AlertTriangle :size="15" />
+                    </button>
+                  </div>
+                </div>
+                <p v-else-if="!officialPresetGroups.length" class="preset-empty-hint">
+                  未找到匹配的官方平台，请尝试其他关键词或切换至「中转站」。
+                </p>
                 <section v-for="group in officialPresetGroups" :key="group.label" class="preset-group">
-                  <h3>{{ group.label }}</h3>
+                  <h3>{{ group.label }} ({{ group.items.length }})</h3>
                   <div class="preset-option-list">
                     <button
                       v-for="preset in group.items"
@@ -465,6 +678,7 @@ defineExpose({ openCreate, edit, closeIfEditing });
                       :class="{ active: form.officialPresetId === preset.id }"
                       type="button"
                       role="radio"
+                      :title="preset.name"
                       :aria-checked="form.officialPresetId === preset.id"
                       :disabled="isEditing"
                       @click="selectOfficialPreset(preset.id)"
@@ -477,47 +691,130 @@ defineExpose({ openCreate, edit, closeIfEditing });
               </div>
             </section>
 
-            <div v-if="form.mode === 'relay'" class="form-row name-interval-row">
-              <label class="field name-field compact-field">
-                <span>名称</span>
-                <input v-model.trim="form.name" autocomplete="off" placeholder="例如：主用站点" required />
-              </label>
-              <label class="field interval-field compact-field">
-                <span>更新间隔</span>
-                <div class="interval-row">
-                  <input v-model.number="form.refreshIntervalMinutes" type="number" min="1" max="1440" required />
-                  <span>分钟</span>
-                </div>
-              </label>
-            </div>
+            <section v-else class="official-preset-picker" aria-labelledby="relay-preset-label">
+              <div class="official-preset-head">
+                <span id="relay-preset-label">中转站类型</span>
+                <span class="official-preset-count">{{ relayPresets.length }} 个标准模板</span>
+              </div>
+              <div class="relay-preset-list" role="radiogroup" aria-labelledby="relay-preset-label">
+                <button
+                  v-for="preset in relayPresets"
+                  :key="preset.id"
+                  class="relay-preset-option"
+                  :class="{ active: form.relayPresetId === preset.id }"
+                  type="button"
+                  role="radio"
+                  :title="preset.description"
+                  :aria-checked="form.relayPresetId === preset.id"
+                  @click="selectRelayPreset(preset.id)"
+                >
+                  <div class="relay-preset-copy">
+                    <strong>{{ preset.name }}</strong>
+                    <small>{{ preset.description }}</small>
+                  </div>
+                  <CheckCircle2 v-if="form.relayPresetId === preset.id" :size="15" />
+                </button>
+              </div>
+            </section>
 
             <label v-if="form.mode === 'relay'" class="field">
               <span>Base URL</span>
-              <input v-model.trim="form.baseUrl" autocomplete="off" placeholder="https://api.example.com" required />
+              <input
+                v-model.trim="form.baseUrl"
+                autocomplete="off"
+                placeholder="https://api.example.com"
+                required
+                @input="handleRelayBaseUrlInput"
+              />
+              <small class="field-help">
+                非本机地址默认要求 HTTPS；本机地址（localhost / 127.0.0.1 / [::1]）可直接填写 HTTP。
+              </small>
             </label>
 
+            <p v-if="isNonLocalHttpUrl" class="relay-target-notice" role="status">
+              <AlertTriangle :size="14" />
+              <span>
+                {{
+                  form.allowInsecureHttp
+                    ? "已开启「允许非本机 HTTP」，API Key 将通过明文 HTTP 发送，请确认仅用于可信内网环境。"
+                    : "检测到非本机 HTTP 地址：为避免明文传输 API Key，默认要求 HTTPS。如确需访问可信局域网服务，请展开下方「可选设置」开启「允许非本机 HTTP」。"
+                }}
+              </span>
+            </p>
+
+            <p v-if="isRelayTargetChanged" class="relay-target-notice" role="status">
+              <AlertTriangle :size="14" />
+              <span>
+                {{
+                  isLegacyRelayMigration
+                    ? "旧版自由自定义接口已升级为中转站标准模板，请选择类型并重新填写密钥完成迁移。"
+                    : isLegacyInsecureHttpOptInRequired
+                      ? "该站点此前使用非本机 HTTP 地址，升级为 HTTPS 或开启「允许非本机 HTTP」后需重新填写密钥。"
+                      : "中转站类型或站点地址已变更，请重新填写密钥（出于安全限制不会沿用旧密钥）。"
+                }}
+              </span>
+            </p>
+
             <label class="field">
-              <span>{{ form.mode === "official" ? selectedOfficialPreset?.credentialLabel || "API Key" : "API Key" }}</span>
+              <span>{{ activePreset?.credentialLabel || "API Key" }}</span>
               <div class="secret-input">
                 <input
                   v-model.trim="form.apiKey"
                   :type="showApiKey ? 'text' : 'password'"
                   autocomplete="off"
-                  :placeholder="isEditing ? '留空则保持原 Key' : form.mode === 'official' ? selectedOfficialPreset?.credentialPlaceholder || 'sk-...' : 'sk-...'"
-                  :required="!isEditing"
+                  :placeholder="isEditing && !isRelayTargetChanged ? '留空则保持原 Key' : activePreset?.credentialPlaceholder || 'sk-...'"
+                  :required="isCredentialRequired"
                 />
                 <button class="icon-button" type="button" title="显示或隐藏 API Key" aria-label="显示或隐藏 API Key" @click="showApiKey = !showApiKey">
                   <EyeOff v-if="showApiKey" :size="18" />
                   <Eye v-else :size="18" />
                 </button>
               </div>
-              <small v-if="form.mode === 'official' && selectedOfficialPreset?.credentialHelp" class="field-help">
-                {{ selectedOfficialPreset.credentialHelp }}
+              <small v-if="activePreset?.credentialHelp" class="field-help">
+                {{ activePreset.credentialHelp }}
               </small>
             </label>
 
+            <div v-if="secondarySpec" class="field">
+              <label class="field-label" for="secondary-credential-input">
+                {{ secondarySpec.label }}
+                <template v-if="!secondarySpec.required && !secondarySpec.label.includes('可选')">（可选）</template>
+              </label>
+              <div class="secret-input">
+                <input
+                  id="secondary-credential-input"
+                  v-model.trim="form.secondaryCredential"
+                  :type="secondarySpec.sensitive ? (showSecondaryCredential ? 'text' : 'password') : 'text'"
+                  autocomplete="off"
+                  :disabled="canClearSavedSecondary && form.clearSecondaryCredential"
+                  :placeholder="isEditing && !isRelayTargetChanged && form.hasSecondaryCredential ? '留空则保持原配置' : secondarySpec.placeholder || ''"
+                  :required="isSecondaryRequired"
+                />
+                <button
+                  v-if="secondarySpec.sensitive"
+                  class="icon-button"
+                  type="button"
+                  title="显示或隐藏辅助凭证"
+                  aria-label="显示或隐藏辅助凭证"
+                  :disabled="canClearSavedSecondary && form.clearSecondaryCredential"
+                  @click="showSecondaryCredential = !showSecondaryCredential"
+                >
+                  <EyeOff v-if="showSecondaryCredential" :size="18" />
+                  <Eye v-else :size="18" />
+                </button>
+              </div>
+              <label v-if="canClearSavedSecondary" class="secondary-clear-row">
+                <input
+                  v-model="form.clearSecondaryCredential"
+                  type="checkbox"
+                  @change="handleClearSecondaryChange"
+                />
+                <span>清除已保存的{{ secondarySpec.label }}</span>
+              </label>
+              <small v-if="secondarySpec.help" class="field-help">{{ secondarySpec.help }}</small>
+            </div>
+
             <section
-              v-if="form.mode === 'official'"
               class="template-config official-options"
               :class="{ collapsed: !isOptionalSettingsOpen }"
             >
@@ -535,16 +832,23 @@ defineExpose({ openCreate, edit, closeIfEditing });
               <div v-if="isOptionalSettingsOpen" class="template-config-body">
                 <label class="field">
                   <span>别名</span>
-                  <input v-model.trim="form.name" autocomplete="off" :placeholder="selectedOfficialPreset?.name || '使用提供商名称'" />
+                  <input v-model.trim="form.name" autocomplete="off" :placeholder="activePreset?.name || '使用平台名称'" />
                 </label>
                 <div class="form-row two-columns official-option-grid">
-                  <label v-if="selectedOfficialPreset?.supportsManualLimit !== false" class="field compact-field">
+                  <label v-if="activePreset?.supportsManualLimit !== false" class="field compact-field">
                     <span>总额度</span>
                     <input v-model.number="form.manualLimit" type="number" min="0" step="any" autocomplete="off" placeholder="选填" />
                   </label>
-                  <label v-if="selectedOfficialPreset?.supportsCurrencyOverride !== false" class="field compact-field">
+                  <label v-if="activePreset?.supportsCurrencyOverride !== false" class="field compact-field">
                     <span>货币</span>
-                    <input v-model.trim="form.currencyOverride" autocomplete="off" :placeholder="selectedOfficialPreset?.defaultUnit || 'USD'" />
+                    <input v-model.trim="form.currencyOverride" autocomplete="off" :placeholder="activePreset?.defaultUnit || 'USD'" />
+                  </label>
+                  <label
+                    v-if="form.mode === 'relay' && selectedRelayPreset?.supportsPriceMultiplier !== false"
+                    class="field compact-field"
+                  >
+                    <span>价格倍率</span>
+                    <input v-model.number="form.priceMultiplier" type="number" min="0" step="any" autocomplete="off" placeholder="1" required />
                   </label>
                   <label class="field compact-field">
                     <span>更新间隔</span>
@@ -554,10 +858,24 @@ defineExpose({ openCreate, edit, closeIfEditing });
                     </div>
                   </label>
                 </div>
+                <div v-if="form.mode === 'relay'" class="alert-toggle-row relay-http-toggle">
+                  <div class="alert-toggle-copy">
+                    <strong>允许非本机 HTTP（明文传输风险）</strong>
+                    <small>默认要求非本机地址使用 HTTPS；仅在访问可信局域网 HTTP 中转站时开启</small>
+                  </div>
+                  <button
+                    class="switch-button"
+                    type="button"
+                    role="switch"
+                    :aria-checked="form.allowInsecureHttp"
+                    aria-label="允许非本机 HTTP（明文传输风险）"
+                    @click="toggleAllowInsecureHttp"
+                  ></button>
+                </div>
               </div>
             </section>
 
-            <section v-if="form.mode === 'official' && testSnapshot" class="official-test-result">
+            <section v-if="testSnapshot" class="official-test-result">
               <div class="json-result-head">
                 <strong>查询结果</strong>
                 <span>{{ testSnapshot.meters.length }} 项额度</span>
@@ -565,135 +883,174 @@ defineExpose({ openCreate, edit, closeIfEditing });
               <div class="official-test-meter-list">
                 <div v-for="meter in testSnapshot.meters" :key="meter.id" class="official-test-meter">
                   <div class="additional-meter-head">
-                    <span>{{ meter.label }}</span>
-                    <strong>{{ formatMeterValue(meter) }} <small>{{ meter.unit }}</small></strong>
+                    <span :title="meter.label">{{ meter.label }}</span>
+                    <strong>{{ formatMeterValueWithUnit(meter) }}</strong>
                   </div>
-                  <div v-if="meterProgress(meter) !== null" class="quota-progress compact-meter-progress">
+                  <div v-if="meterRemainingPercent(meter) !== null" class="quota-progress compact-meter-progress">
                     <div class="quota-progress-text">
-                      <span>{{ meterUsageText(meter) }}</span>
-                      <strong>{{ meterRemainingPercent(meter)?.toFixed(1) }}%</strong>
+                      <span>{{ formatMeterUsage(meter) }}</span>
+                      <strong>剩余 {{ meterRemainingPercent(meter)?.toFixed(1) }}%</strong>
                     </div>
                     <div class="quota-progress-track">
-                      <span :style="{ width: `${meterProgress(meter)}%` }"></span>
+                      <span
+                        :class="testMeterBarClass(meter)"
+                        :style="{ width: `${meterRemainingPercent(meter)}%` }"
+                      ></span>
                     </div>
                   </div>
+                  <span v-else-if="formatMeterUsage(meter)" class="meter-usage-only">{{ formatMeterUsage(meter) }}</span>
+                  <span v-if="meter.resetAt" class="quota-reset-text">
+                    {{ formatResetCountdown(meter.resetAt) }} · {{ formatDateTime(meter.resetAt) }}
+                  </span>
                 </div>
               </div>
             </section>
 
-            <section v-if="form.mode === 'relay'" class="template-config" aria-label="路由与响应配置">
-              <div class="template-config-body">
-                <label class="field">
-                  <span>Path</span>
-                  <input v-model.trim="form.requestPath" autocomplete="off" placeholder="/v1/usage" required />
-                </label>
-                <div class="form-row two-columns">
-                  <div class="field compact-field">
-                    <span>请求方式</span>
-                    <div class="segmented-control">
-                      <button v-for="method in (['GET', 'POST'] as const)" :key="method" class="segment-button" :class="{ active: form.requestMethod === method }" type="button" @click="setRequestMethod(method)">
-                        {{ method }}
-                      </button>
-                    </div>
+            <section class="template-config" :class="{ collapsed: !isAlertConfigOpen }">
+              <button
+                class="template-config-toggle"
+                type="button"
+                :aria-expanded="isAlertConfigOpen"
+                title="展开或收起低额度提醒配置"
+                @click="isAlertConfigOpen = !isAlertConfigOpen"
+              >
+                <span style="display: inline-flex; align-items: center; gap: 6px">
+                  <Bell :size="14" />
+                  低额度提醒{{ alertForm.enabled ? "（已启用）" : "" }}
+                </span>
+                <ChevronDown v-if="isAlertConfigOpen" :size="17" />
+                <ChevronRight v-else :size="17" />
+              </button>
+
+              <div v-if="isAlertConfigOpen" class="template-config-body">
+                <div class="alert-toggle-row">
+                  <div class="alert-toggle-copy">
+                    <strong>启用此站点低额度提醒</strong>
+                    <small>低于阈值时在主面板与浮窗高亮并触发系统通知</small>
                   </div>
-                  <div class="field compact-field">
-                    <span>鉴权位置</span>
-                    <div class="segmented-control">
-                      <button v-for="placement in (['header', 'body'] as const)" :key="placement" class="segment-button" :class="{ active: form.authPlacement === placement }" type="button" @click="setAuthPlacement(placement)">
-                        {{ placement === "header" ? "Header" : "Body" }}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <label class="field">
-                  <span>Headers JSON</span>
-                  <textarea v-model.trim="form.requestHeaders" spellcheck="false" rows="4" required />
-                </label>
-                <label v-if="form.requestMethod === 'POST'" class="field">
-                  <span>Body JSON</span>
-                  <textarea v-model.trim="form.requestBody" spellcheck="false" rows="4" />
-                </label>
-                <p class="path-preview-note">
-                  <Info :size="14" />
-                  <span>右侧路径预览来自测试响应，实际数据会在刷新时实时获取。</span>
-                </p>
-                <div class="path-map">
-                  <label class="field compact-field">
-                    <span>价格倍率</span>
-                    <input v-model.number="form.priceMultiplier" type="number" min="0" step="any" autocomplete="off" placeholder="1" required />
-                  </label>
-                  <div v-for="key in JSON_PATH_KEYS" :key="key" class="field compact-field">
-                    <span>{{ JSON_PATH_LABELS[key] }}路径</span>
-                    <div class="path-control">
-                      <span v-if="key === 'limit' && form.manualLimit !== ''" class="path-mode-status">当前使用手填总额度</span>
-                      <input
-                        v-else
-                        v-model.trim="form.jsonPaths[key]"
-                        :class="{ 'path-mode-input': key === 'unit' && !form.jsonPaths.unit }"
-                        autocomplete="off"
-                        :aria-label="`${JSON_PATH_LABELS[key]}路径`"
-                        :placeholder="key === 'unit' && !form.jsonPaths.unit ? '当前使用手填单位' : ''"
-                        :required="isJsonPathRequired(key)"
-                      />
-                      <input
-                        v-if="key === 'limit'"
-                        :value="form.manualLimit"
-                        class="path-value path-value-input"
-                        type="number"
-                        step="any"
-                        autocomplete="off"
-                        aria-label="手填总额度"
-                        :placeholder="getJsonPathPreview(key)"
-                        @input="updateManualLimit"
-                      />
-                      <input
-                        v-else-if="key === 'unit'"
-                        v-model.trim="form.defaultUnit"
-                        class="path-value path-value-input"
-                        type="text"
-                        autocomplete="off"
-                        aria-label="默认单位"
-                        :placeholder="getJsonPathPreview(key)"
-                        required
-                      />
-                      <span v-else class="path-value path-value-preview" :title="getJsonPathPreview(key)">
-                        {{ getJsonPathPreview(key) }}
-                      </span>
-                    </div>
-                  </div>
+                  <button
+                    class="switch-button"
+                    type="button"
+                    role="switch"
+                    :aria-checked="alertForm.enabled"
+                    aria-label="启用此站点低额度提醒"
+                    @click="alertForm.enabled = !alertForm.enabled"
+                  ></button>
                 </div>
 
-                <section v-if="testResponse !== null" class="json-result">
-                  <div class="json-result-head">
-                    <strong>JSON 响应</strong>
-                    <span>{{ jsonLeaves.length }} 个参数</span>
-                  </div>
-                  <div class="json-leaf-list">
+                <template v-if="alertForm.enabled">
+                  <div class="alert-toggle-row">
+                    <div class="alert-toggle-copy">
+                      <strong>推送系统通知</strong>
+                      <small>关闭后仅在卡片和浮窗高亮，不弹出系统通知</small>
+                    </div>
                     <button
-                      v-for="leaf in jsonLeaves"
-                      :key="leaf.path"
-                      class="json-leaf"
-                      :class="{ selected: selectedJsonLeaf?.path === leaf.path }"
+                      class="switch-button"
                       type="button"
-                      @click="selectedJsonLeaf = leaf"
-                    >
-                      <code>{{ leaf.path }}</code>
-                      <span>{{ leaf.preview }}</span>
-                    </button>
+                      role="switch"
+                      :aria-checked="alertForm.notify"
+                      aria-label="推送系统通知"
+                      @click="alertForm.notify = !alertForm.notify"
+                    ></button>
                   </div>
-                  <div v-if="selectedJsonLeaf" class="json-path-actions">
-                    <code>{{ selectedJsonLeaf.path }}</code>
-                    <button v-for="key in JSON_PATH_KEYS" :key="key" class="button button-ghost" type="button" @click="setSelectedPath(key)">
-                      设置为{{ JSON_PATH_LABELS[key] }}
-                    </button>
+
+                  <div class="alert-toggle-row">
+                    <div class="alert-toggle-copy">
+                      <strong>连续刷新失败提醒</strong>
+                      <small>连续 2 次查询失败时发出异常提醒</small>
+                    </div>
+                    <button
+                      class="switch-button"
+                      type="button"
+                      role="switch"
+                      :aria-checked="alertForm.alertOnError"
+                      aria-label="连续刷新失败提醒"
+                      @click="alertForm.alertOnError = !alertForm.alertOnError"
+                    ></button>
                   </div>
-                  <button class="json-preview-toggle" type="button" :aria-expanded="isJsonPreviewOpen" @click="isJsonPreviewOpen = !isJsonPreviewOpen">
-                    <span>原始 JSON 响应</span>
-                    <ChevronDown v-if="isJsonPreviewOpen" :size="16" />
-                    <ChevronRight v-else :size="16" />
-                  </button>
-                  <pre v-if="isJsonPreviewOpen" class="json-preview">{{ testJsonText }}</pre>
-                </section>
+
+                  <label class="field compact-field">
+                    <span>提醒冷却时间</span>
+                    <select v-model="alertForm.cooldownMinutes">
+                      <option v-for="item in COOLDOWN_CHOICES" :key="String(item.value)" :value="item.value">
+                        {{ item.label }}
+                      </option>
+                    </select>
+                  </label>
+
+                  <div class="alert-rule-grid">
+                    <label class="field compact-field">
+                      <span>警告：剩余低于（{{ activePreset?.defaultUnit || "主单位" }}）</span>
+                      <input v-model.number="alertForm.defaultRule.remainingBelow" type="number" min="0" step="any" placeholder="选填" />
+                    </label>
+                    <label class="field compact-field">
+                      <span>告急：剩余低于</span>
+                      <input v-model.number="alertForm.defaultRule.criticalRemainingBelow" type="number" min="0" step="any" placeholder="选填" />
+                    </label>
+                    <label class="field compact-field">
+                      <span>警告：剩余比例低于 (%)</span>
+                      <input v-model.number="alertForm.defaultRule.remainingPercentBelow" type="number" min="0" max="100" step="1" placeholder="留空沿用全局" />
+                    </label>
+                    <label class="field compact-field">
+                      <span>告急：剩余比例低于 (%)</span>
+                      <input v-model.number="alertForm.defaultRule.criticalPercentBelow" type="number" min="0" max="100" step="1" placeholder="选填" />
+                    </label>
+                  </div>
+
+                  <div v-if="isEditing && editingMeters.length > 1" class="meter-rule-list">
+                    <span class="settings-section-title">分项额度单独阈值（选填）</span>
+                    <div v-for="meter in editingMeters" :key="meter.id" class="meter-rule-card">
+                      <div class="meter-rule-head">
+                        <span>{{ meter.label }}</span>
+                        <small>{{ meter.unit }}</small>
+                      </div>
+                      <div v-if="alertForm.meterRules[meter.id]" class="alert-rule-grid">
+                        <label class="field compact-field">
+                          <span>警告低于 ({{ meter.unit }})</span>
+                          <input
+                            v-model.number="alertForm.meterRules[meter.id].remainingBelow"
+                            type="number"
+                            min="0"
+                            step="any"
+                            placeholder="选填"
+                          />
+                        </label>
+                        <label class="field compact-field">
+                          <span>告急低于 ({{ meter.unit }})</span>
+                          <input
+                            v-model.number="alertForm.meterRules[meter.id].criticalRemainingBelow"
+                            type="number"
+                            min="0"
+                            step="any"
+                            placeholder="选填"
+                          />
+                        </label>
+                        <label v-if="meter.limit !== null" class="field compact-field">
+                          <span>警告比例低于 (%)</span>
+                          <input
+                            v-model.number="alertForm.meterRules[meter.id].remainingPercentBelow"
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            placeholder="选填"
+                          />
+                        </label>
+                        <label v-if="meter.limit !== null" class="field compact-field">
+                          <span>告急比例低于 (%)</span>
+                          <input
+                            v-model.number="alertForm.meterRules[meter.id].criticalPercentBelow"
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            placeholder="选填"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </template>
               </div>
             </section>
 
@@ -701,24 +1058,25 @@ defineExpose({ openCreate, edit, closeIfEditing });
               <AlertTriangle :size="16" />
               {{ errorMessage }}
             </p>
-            <div class="modal-actions provider-modal-actions">
-              <div class="test-request-row">
-                <button class="button button-ghost" type="button" :disabled="testingRequest" @click="sendTestRequest">
-                  <Loader2 v-if="testingRequest" :size="16" class="spinning" />
-                  <Send v-else :size="16" />
-                  测试
-                </button>
-                <span v-if="testMessage" class="test-message">{{ testMessage }}</span>
-              </div>
-              <div class="modal-action-group">
-                <button class="button button-ghost" type="button" :disabled="saving" @click="close">取消</button>
-                <button class="button button-primary" type="submit" :disabled="saving">
-                  <Loader2 v-if="saving" :size="16" class="spinning" />
-                  <Save v-else-if="isEditing" :size="16" />
-                  <Plus v-else :size="16" />
-                  {{ isEditing ? "保存" : "添加" }}
-                </button>
-              </div>
+          </div>
+
+          <div class="modal-actions provider-modal-actions">
+            <div class="test-request-row">
+              <button class="button button-ghost" type="button" :disabled="testingRequest" @click="sendTestRequest">
+                <Loader2 v-if="testingRequest" :size="16" class="spinning" />
+                <Send v-else :size="16" />
+                测试
+              </button>
+              <span v-if="testMessage" class="test-message">{{ testMessage }}</span>
+            </div>
+            <div class="modal-action-group">
+              <button class="button button-ghost" type="button" :disabled="saving" @click="close">取消</button>
+              <button class="button button-primary" type="submit" :disabled="saving">
+                <Loader2 v-if="saving" :size="16" class="spinning" />
+                <Save v-else-if="isEditing" :size="16" />
+                <Plus v-else :size="16" />
+                {{ isEditing ? "保存" : "添加" }}
+              </button>
             </div>
           </div>
         </form>

@@ -2,8 +2,9 @@
 
 const PROVIDER_PREFIX = "quota-provider/";
 const DELETED_PROVIDER_PREFIX = "quota-deleted-provider/";
+const ALERT_SETTINGS_DOC_ID = "quota-settings/alerts";
 const REMOVE_RETRY_COUNT = 3;
-const PUT_RETRY_COUNT = 3;
+const PUT_RETRY_COUNT = 5;
 
 function createProviderStore(getDb) {
   if (typeof getDb !== "function") {
@@ -89,6 +90,13 @@ function createProviderStore(getDb) {
     return doc;
   }
 
+  function sortOrderValue(doc) {
+    const num = doc && typeof doc.sortOrder === "number" && Number.isFinite(doc.sortOrder)
+      ? doc.sortOrder
+      : Infinity;
+    return num;
+  }
+
   async function listProviderDocs() {
     const database = db();
     const [docs, deletedDocs] = await Promise.all([
@@ -101,7 +109,14 @@ function createProviderStore(getDb) {
 
     return docs
       .filter((doc) => doc && !doc._deleted && !deletedIds.has(idFromDoc(doc)))
-      .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+      .sort((a, b) => {
+        const orderA = sortOrderValue(a);
+        const orderB = sortOrderValue(b);
+        if (orderA !== orderB) {
+          return orderA - orderB;
+        }
+        return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+      });
   }
 
   async function putNewProviderDoc(doc) {
@@ -150,6 +165,45 @@ function createProviderStore(getDb) {
       ...current,
       ...patch
     }));
+  }
+
+  async function getAlertSettingsDoc() {
+    return getLiveDoc(ALERT_SETTINGS_DOC_ID);
+  }
+
+  async function saveAlertSettingsDoc(updater) {
+    if (typeof updater !== "function") {
+      throw new TypeError("updater 必须是函数");
+    }
+
+    let lastError = null;
+    for (let attempt = 0; attempt < PUT_RETRY_COUNT; attempt += 1) {
+      const current = await getLiveDoc(ALERT_SETTINGS_DOC_ID);
+      const next = await updater(current);
+
+      if (next === null || next === undefined) {
+        return current;
+      }
+
+      const doc = {
+        ...next,
+        _id: ALERT_SETTINGS_DOC_ID,
+        ...(current && current._rev ? { _rev: current._rev } : {})
+      };
+
+      try {
+        const result = await db().put(doc);
+        assertDbResult(result, "保存告警设置");
+        return getLiveDoc(ALERT_SETTINGS_DOC_ID);
+      } catch (error) {
+        lastError = error;
+        if (!isConflictError(error)) {
+          throw error;
+        }
+      }
+    }
+
+    throw lastError || new Error("保存告警设置失败");
   }
 
   async function ensureDeletedMarker(id) {
@@ -226,6 +280,8 @@ function createProviderStore(getDb) {
     putNewProviderDoc,
     updateProviderDoc,
     putProviderPatch,
+    getAlertSettingsDoc,
+    saveAlertSettingsDoc,
     deleteProviderDoc,
     isProviderDeleted
   };
@@ -234,5 +290,7 @@ function createProviderStore(getDb) {
 module.exports = {
   PROVIDER_PREFIX,
   DELETED_PROVIDER_PREFIX,
+  ALERT_SETTINGS_DOC_ID,
+  PUT_RETRY_COUNT,
   createProviderStore
 };

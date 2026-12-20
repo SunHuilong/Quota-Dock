@@ -3,7 +3,6 @@ const GLASS_SELECTOR = "[data-glass-reactive]";
 export function useGlassPointer(root: Document | HTMLElement = document) {
   const precisePointer = window.matchMedia("(hover: hover) and (pointer: fine)");
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const surfaceRoot = root instanceof Document ? root.querySelector<HTMLElement>(GLASS_SELECTOR) : root;
 
   let activeSurface: HTMLElement | null = null;
   let pendingSurface: HTMLElement | null = null;
@@ -11,8 +10,14 @@ export function useGlassPointer(root: Document | HTMLElement = document) {
   let pendingY = 0;
   let frame = 0;
 
-  function isInsideRoot(target: EventTarget | null) {
-    return Boolean(surfaceRoot && target instanceof Node && surfaceRoot.contains(target));
+  function isWithinRoot(node: EventTarget | null): boolean {
+    if (!(node instanceof Node)) {
+      return false;
+    }
+    if (root instanceof Document) {
+      return root.contains(node);
+    }
+    return root === node || root.contains(node);
   }
 
   function clearActiveSurface() {
@@ -40,12 +45,15 @@ export function useGlassPointer(root: Document | HTMLElement = document) {
       return;
     }
 
-    const x = Math.min(1, Math.max(0, (pendingX - bounds.left) / bounds.width));
-    const y = Math.min(1, Math.max(0, (pendingY - bounds.top) / bounds.height));
-    surface.style.setProperty("--glass-x", `${(x * 100).toFixed(2)}%`);
-    surface.style.setProperty("--glass-y", `${(y * 100).toFixed(2)}%`);
-    surface.style.setProperty("--glass-shift-x", `${((x - 0.5) * 2.4).toFixed(2)}px`);
-    surface.style.setProperty("--glass-shift-y", `${((y - 0.5) * 1.6).toFixed(2)}px`);
+    const x = Math.min(bounds.width, Math.max(0, pendingX - bounds.left));
+    const y = Math.min(bounds.height, Math.max(0, pendingY - bounds.top));
+    const nx = x / bounds.width;
+    const ny = y / bounds.height;
+
+    surface.style.setProperty("--glass-x", `${x.toFixed(1)}px`);
+    surface.style.setProperty("--glass-y", `${y.toFixed(1)}px`);
+    surface.style.setProperty("--glass-shift-x", `${((nx - 0.5) * 3).toFixed(2)}px`);
+    surface.style.setProperty("--glass-shift-y", `${((ny - 0.5) * 2).toFixed(2)}px`);
   }
 
   function handlePointerMove(event: PointerEvent) {
@@ -59,7 +67,7 @@ export function useGlassPointer(root: Document | HTMLElement = document) {
     }
 
     const target = event.target instanceof Element ? event.target.closest<HTMLElement>(GLASS_SELECTOR) : null;
-    if (!target || !isInsideRoot(target)) {
+    if (!target || !isWithinRoot(target)) {
       pendingSurface = null;
       clearActiveSurface();
       return;
@@ -74,11 +82,16 @@ export function useGlassPointer(root: Document | HTMLElement = document) {
     }
   }
 
-  function handlePointerOut(event: PointerEvent) {
-    if (!isInsideRoot(event.relatedTarget)) {
+  function handlePointerLeave(event: PointerEvent) {
+    if (!event.relatedTarget || !isWithinRoot(event.relatedTarget)) {
       pendingSurface = null;
       clearActiveSurface();
     }
+  }
+
+  function handleWindowBlur() {
+    pendingSurface = null;
+    clearActiveSurface();
   }
 
   function handleMotionPreferenceChange() {
@@ -93,13 +106,15 @@ export function useGlassPointer(root: Document | HTMLElement = document) {
   }
 
   root.addEventListener("pointermove", handlePointerMove as EventListener, { passive: true });
-  root.addEventListener("pointerout", handlePointerOut as EventListener, { passive: true });
+  root.addEventListener("pointerout", handlePointerLeave as EventListener, { passive: true });
+  window.addEventListener("blur", handleWindowBlur);
   reducedMotion.addEventListener("change", handleMotionPreferenceChange);
   precisePointer.addEventListener("change", handleMotionPreferenceChange);
 
   return () => {
     root.removeEventListener("pointermove", handlePointerMove as EventListener);
-    root.removeEventListener("pointerout", handlePointerOut as EventListener);
+    root.removeEventListener("pointerout", handlePointerLeave as EventListener);
+    window.removeEventListener("blur", handleWindowBlur);
     reducedMotion.removeEventListener("change", handleMotionPreferenceChange);
     precisePointer.removeEventListener("change", handleMotionPreferenceChange);
     if (frame) {

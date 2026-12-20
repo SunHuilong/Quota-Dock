@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  floatingDensity,
   nonNegativeInteger,
   nullableString,
   strictObject,
@@ -46,6 +47,8 @@ const platform = strictObject({
   categoryLabel: { type: "string" },
   credentialLabel: { type: "string" },
   credentialHelp: { type: "string" },
+  credentialFieldCount: { type: "integer", enum: [1, 2] },
+  secondaryCredentialLabel: nullableString,
   defaultUnit: { type: "string" },
   supportsManualLimit: { type: "boolean" },
   supportsCurrencyOverride: { type: "boolean" }
@@ -54,7 +57,7 @@ const platform = strictObject({
 const manifest = {
   pluginName: "Quota Dock - AI额度看板",
   description:
-    "Quota Dock 用于集中查询和监控 AI API 平台的账户余额与套餐额度。\n\n支持平台\nDeepSeek\nKimi\n阶跃星辰 StepFun\nSiliconFlow（国际）\n302.AI\nNovita AI\nOpenRouter\nMiniMax Token Plan\n智谱 GLM Coding Plan\nZ.AI Coding Plan\nAIHubMix\n\n支持查询\n账户余额\n总额度与已用额度\nCoding Plan 套餐额度\n额度重置时间\n多货币余额汇总\n\n主要功能\n集中管理官方平台与中转站\n支持自定义 Base URL、API Key、请求参数和 JSON 字段映射\n自动刷新余额与额度\n桌面浮窗实时监控\n通过 uTools MCP 向 AI Agent 提供安全的额度查询、健康检查和浮窗控制能力",
+    "Quota Dock 用于集中查询和监控 AI API 平台的账户余额与套餐额度。\n\n支持查询\n账户余额与多货币汇总\n总额度、已用额度与消耗趋势\nCoding / Token Plan 套餐额度与重置倒计时\n低余额与低额度告警通知\n\n主要功能\n集中管理 27 个官方平台与 5 类标准中转站模板（Sub2API、New API / One API、OpenAI 账单兼容、LiteLLM Proxy）\nuTools 搜索框实时速查余额（mainPush）与动态站点指令\n支持详细 / 紧凑切换、置顶、快捷移角与透明度调节的桌面浮窗\n通过 uTools MCP 向 AI Agent 提供安全的额度查询、健康检查和浮窗控制能力",
   author: "Codex",
   homepage: "",
   version: packageJson.version,
@@ -64,12 +67,12 @@ const manifest = {
   pluginSetting: { height: 520 },
   tools: {
     quota_overview: {
-      description: "刷新全部已配置站点，并返回不含凭证和请求配置的额度总览、状态统计及按币种汇总。单个站点失败不会中断其他站点。",
+      description: "刷新全部已配置站点，并返回不含凭证和请求配置的额度总览、状态统计、告警状态及按币种汇总。单个站点失败不会中断其他站点。",
       inputSchema: strictObject({}, []),
       outputSchema: overviewOutput
     },
     quota_provider_detail: {
-      description: "刷新指定站点并返回该站点的全部额度项。返回值经过脱敏，不包含 API Key、URL、请求配置或原始上游响应。",
+      description: "刷新指定站点并返回该站点的全部额度项与当前告警。返回值经过脱敏，不包含 API Key、辅助凭证、URL、请求配置或原始上游响应。",
       inputSchema: strictObject({ providerId }, ["providerId"]),
       outputSchema: withSchemaDefs(
         strictObject({
@@ -92,11 +95,12 @@ const manifest = {
       outputSchema: refreshOutput
     },
     quota_health_check: {
-      description: "刷新全部站点并检查缺少凭证、预设不可用、刷新失败、未查询、数据过期和低剩余比例。默认阈值为 20% 与 60 分钟。",
+      description: "刷新全部站点并检查缺少凭证、预设不可用、刷新失败、未查询、数据过期、低余额与低剩余比例。默认启用站点自定义告警规则，回退阈值为 20% 与 60 分钟。",
       inputSchema: strictObject(
         {
           remainingPercentBelow: { type: "number", minimum: 0, maximum: 100 },
-          staleAfterMinutes: { type: "number", exclusiveMinimum: 0, maximum: 525600 }
+          staleAfterMinutes: { type: "number", exclusiveMinimum: 0, maximum: 525600 },
+          useProviderAlertRules: { type: "boolean" }
         },
         []
       ),
@@ -124,11 +128,18 @@ const manifest = {
       })
     },
     quota_floating_window: {
-      description: "打开或关闭 Quota Dock 桌面浮窗。关闭不存在的浮窗会按成功处理，并返回当前打开状态和站点展示配置。",
-      inputSchema: strictObject({ action: { type: "string", enum: ["open", "close"] } }, ["action"]),
+      description: "打开或关闭 Quota Dock 桌面浮窗，可选切换展示密度（expanded/compact）。关闭不存在的浮窗会按成功处理，并返回当前状态与站点展示配置。",
+      inputSchema: strictObject(
+        {
+          action: { type: "string", enum: ["open", "close"] },
+          density: floatingDensity
+        },
+        ["action"]
+      ),
       outputSchema: withSchemaDefs(
         strictObject({
           isOpen: { type: "boolean" },
+          density: floatingDensity,
           providers: { type: "array", items: { $ref: "#/$defs/floatingProvider" } }
         }),
         ["floatingProvider"]
@@ -151,7 +162,40 @@ const manifest = {
     {
       code: "quota-inquiry",
       explain: "Quota Dock - AI额度看板",
+      description: "Quota Dock - AI额度看板",
       cmds: ["Quota Dock", "AI额度看板", "余额查询", "额度查询", "中转站余额"]
+    },
+    {
+      code: "quota-quick-peek",
+      explain: "在 uTools 搜索框直接速查 AI 余额与套餐额度",
+      description: "在 uTools 搜索框直接速查 AI 余额与套餐额度",
+      mainPush: true,
+      cmds: [
+        "余额",
+        "额度",
+        "quota",
+        {
+          type: "regex",
+          label: "速查 AI 额度",
+          match: "/^(?:余额|额度|quota|yd)\\s+.+$/i",
+          minLength: 3,
+          maxLength: 60
+        }
+      ]
+    },
+    {
+      code: "quota-floating-toggle",
+      explain: "打开或关闭 Quota Dock 桌面浮窗",
+      description: "打开或关闭 Quota Dock 桌面浮窗",
+      mainHide: true,
+      cmds: ["AI额度浮窗", "额度浮窗", "Quota Floating"]
+    },
+    {
+      code: "quota-refresh-all",
+      explain: "静默刷新全部 AI 站点额度",
+      description: "静默刷新全部 AI 站点额度",
+      mainHide: true,
+      cmds: ["刷新AI额度", "刷新全部额度"]
     }
   ]
 };

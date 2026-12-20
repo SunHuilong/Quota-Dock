@@ -1,21 +1,16 @@
 "use strict";
 
 const {
-  AUTH_PLACEMENT_HEADER,
-  BALANCE_ROUTE,
-  DEFAULT_JSON_PATHS,
   DEFAULT_PRICE_MULTIPLIER,
   DEFAULT_UNIT,
   PROVIDER_MODE_OFFICIAL,
   PROVIDER_MODE_RELAY,
-  REQUEST_METHOD_GET,
   clampRefreshInterval,
-  getDefaultAdvancedBodyText,
-  getDefaultAdvancedHeadersText,
   normalizeQuotaSnapshot
 } = require("./quota-core.js");
+const { normalizeProviderAlertConfig } = require("./quota-alerts.js");
 
-const PROVIDER_SCHEMA_VERSION = 2;
+const PROVIDER_SCHEMA_VERSION = 3;
 const LEGACY_INVALID_MESSAGE = "历史额度记录标记为无效";
 const INVALID_SNAPSHOT_MESSAGE = "额度快照数据损坏";
 
@@ -25,11 +20,22 @@ function stringValue(value, fallback) {
 }
 
 function finiteNumberOrNull(value) {
-  if (value === undefined || value === null || (typeof value === "string" && !value.trim())) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== "number" && typeof value !== "string") {
+    return null;
+  }
+  if (typeof value === "string" && !value.trim()) {
     return null;
   }
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
+}
+
+function positiveNumberOrNull(value) {
+  const number = finiteNumberOrNull(value);
+  return number !== null && number > 0 ? number : null;
 }
 
 function combineErrors(...messages) {
@@ -39,38 +45,17 @@ function combineErrors(...messages) {
 function decodeLegacyMode(value) {
   const mode = String(value || "").trim().toLowerCase();
 
-  if (!mode || mode === "standard" || mode === PROVIDER_MODE_RELAY) {
-    return { mode: PROVIDER_MODE_RELAY, legacyTemplateId: "openai-usage", error: "" };
-  }
-  if (mode === "advanced") {
-    return { mode: PROVIDER_MODE_RELAY, legacyTemplateId: "custom", error: "" };
+  if (!mode || mode === "standard" || mode === "advanced" || mode === PROVIDER_MODE_RELAY) {
+    return { mode: PROVIDER_MODE_RELAY, error: "" };
   }
   if (mode === PROVIDER_MODE_OFFICIAL) {
-    return { mode: PROVIDER_MODE_OFFICIAL, legacyTemplateId: "custom", error: "" };
+    return { mode: PROVIDER_MODE_OFFICIAL, error: "" };
   }
 
   return {
     mode: PROVIDER_MODE_RELAY,
-    legacyTemplateId: "custom",
     error: `未知站点模式：${mode}`
   };
-}
-
-// Only the read boundary knows historical templates. Materialize their defaults
-// before writing a self-contained professional configuration.
-function legacyJsonPaths(templateId) {
-  if (templateId === "openai-usage") {
-    return { used: "subscription.daily_usage_usd", limit: "subscription.daily_limit_usd" };
-  }
-  if (templateId === "rate-limits") {
-    return {
-      balance: "rate_limits[0].remaining",
-      used: "rate_limits[0].used",
-      limit: "rate_limits[0].limit",
-      resetAt: "rate_limits[0].reset_at"
-    };
-  }
-  return {};
 }
 
 function normalizeStoredSnapshot(snapshot, defaultUnit) {
@@ -108,7 +93,8 @@ function legacyScalarSnapshot(doc, defaultUnit) {
 }
 
 function decodeSnapshot(doc, defaultUnit) {
-  if (Number(doc.schemaVersion) === PROVIDER_SCHEMA_VERSION) {
+  const rawVersion = finiteNumberOrNull(doc.schemaVersion);
+  if (rawVersion !== null && rawVersion >= 2) {
     if (!doc.snapshot) {
       return { snapshot: null, error: "" };
     }
@@ -150,26 +136,33 @@ function decodeSnapshot(doc, defaultUnit) {
 
 function decodeProviderDocument(rawDocument) {
   const doc = rawDocument && typeof rawDocument === "object" ? rawDocument : {};
+  const rawVersion = finiteNumberOrNull(doc.schemaVersion);
+  const isLegacyDoc = rawVersion === null || rawVersion < 2;
   const modeResult = decodeLegacyMode(doc.mode);
-  const historicalTemplateId = stringValue(doc.templateId, modeResult.legacyTemplateId);
   const defaultUnit = stringValue(doc.defaultUnit || doc.lastUnit, DEFAULT_UNIT);
   const snapshotResult = decodeSnapshot(doc, defaultUnit);
-  const legacyValidityError = doc.lastIsValid === false && !doc.lastError ? LEGACY_INVALID_MESSAGE : "";
+  const legacyValidityError =
+    isLegacyDoc && doc.lastIsValid === false && !doc.lastError ? LEGACY_INVALID_MESSAGE : "";
+
   const lastError = combineErrors(
     doc.lastError,
     legacyValidityError,
     modeResult.error,
     snapshotResult.error
   );
+
   const common = {
     _id: stringValue(doc._id, ""),
     ...(doc._rev ? { _rev: doc._rev } : {}),
     schemaVersion: PROVIDER_SCHEMA_VERSION,
     mode: modeResult.mode,
     name: stringValue(doc.name, "未命名站点"),
-    manualLimit: finiteNumberOrNull(doc.manualLimit),
+    manualLimit: positiveNumberOrNull(doc.manualLimit),
     refreshIntervalMinutes: clampRefreshInterval(doc.refreshIntervalMinutes),
     showInFloatingWindow: doc.showInFloatingWindow !== false,
+    sortOrder: finiteNumberOrNull(doc.sortOrder),
+    group: stringValue(doc.group, "").slice(0, 40),
+    alertConfig: normalizeProviderAlertConfig(doc.alertConfig),
     snapshot: snapshotResult.snapshot,
     lastCheckedAt: doc.lastCheckedAt ? String(doc.lastCheckedAt) : null,
     lastError,
@@ -185,34 +178,22 @@ function decodeProviderDocument(rawDocument) {
     };
   }
 
-  const priceMultiplier = finiteNumberOrNull(doc.priceMultiplier);
+  const priceMultiplier = positiveNumberOrNull(doc.priceMultiplier);
+
   return {
     ...common,
+    relayPresetId: stringValue(doc.relayPresetId, ""),
     baseUrl: stringValue(doc.baseUrl, ""),
-    templateId: "custom",
-    requestPath: stringValue(doc.requestPath, BALANCE_ROUTE),
-    requestMethod: stringValue(doc.requestMethod, REQUEST_METHOD_GET).toUpperCase(),
-    authPlacement: stringValue(doc.authPlacement, AUTH_PLACEMENT_HEADER).toLowerCase(),
-    requestHeaders: stringValue(
-      doc.requestHeaders,
-      getDefaultAdvancedHeadersText(AUTH_PLACEMENT_HEADER)
-    ),
-    requestBody:
-      doc.requestBody === undefined || doc.requestBody === null
-        ? getDefaultAdvancedBodyText(doc.authPlacement || AUTH_PLACEMENT_HEADER)
-        : String(doc.requestBody),
-    jsonPaths: {
-      ...DEFAULT_JSON_PATHS,
-      ...legacyJsonPaths(historicalTemplateId),
-      ...(doc.jsonPaths && typeof doc.jsonPaths === "object" ? doc.jsonPaths : {})
-    },
+    allowInsecureHttp: Boolean(doc.allowInsecureHttp),
+    currencyOverride: stringValue(doc.currencyOverride, "").toUpperCase(),
     defaultUnit,
-    priceMultiplier: priceMultiplier !== null && priceMultiplier > 0 ? priceMultiplier : DEFAULT_PRICE_MULTIPLIER
+    priceMultiplier: priceMultiplier !== null ? priceMultiplier : DEFAULT_PRICE_MULTIPLIER
   };
 }
 
-function encodeProviderDocument(provider) {
+function encodeProviderDocument(provider, options) {
   const source = decodeProviderDocument({ ...provider, schemaVersion: PROVIDER_SCHEMA_VERSION });
+  const includeRuntimeCache = Boolean(options && options.includeRuntimeCache);
   const common = {
     _id: source._id,
     ...(source._rev ? { _rev: source._rev } : {}),
@@ -222,9 +203,16 @@ function encodeProviderDocument(provider) {
     manualLimit: source.manualLimit,
     refreshIntervalMinutes: source.refreshIntervalMinutes,
     showInFloatingWindow: source.showInFloatingWindow,
-    snapshot: source.snapshot,
-    lastCheckedAt: source.lastCheckedAt,
-    lastError: source.lastError,
+    sortOrder: source.sortOrder,
+    group: source.group,
+    alertConfig: source.alertConfig,
+    ...(includeRuntimeCache
+      ? {
+          snapshot: source.snapshot,
+          lastCheckedAt: source.lastCheckedAt,
+          lastError: source.lastError
+        }
+      : {}),
     createdAt: source.createdAt,
     updatedAt: source.updatedAt
   };
@@ -239,14 +227,10 @@ function encodeProviderDocument(provider) {
 
   return {
     ...common,
+    relayPresetId: source.relayPresetId,
     baseUrl: source.baseUrl,
-    templateId: source.templateId,
-    requestPath: source.requestPath,
-    requestMethod: source.requestMethod,
-    authPlacement: source.authPlacement,
-    requestHeaders: source.requestHeaders,
-    requestBody: source.requestBody,
-    jsonPaths: source.jsonPaths,
+    allowInsecureHttp: Boolean(source.allowInsecureHttp),
+    currencyOverride: source.currencyOverride,
     defaultUnit: source.defaultUnit,
     priceMultiplier: source.priceMultiplier
   };

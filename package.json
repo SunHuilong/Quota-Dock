@@ -1,6 +1,7 @@
 {
   "name": "quota-dock",
   "version": "0.2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "description": "Quota Dock - 支持官方 AI API、中转站和 Coding Plan 的余额与额度查询 uTools 插件。",
   "scripts": {

@@ -9,8 +9,7 @@ const {
   createHealthReport,
   createOverview,
   createRefreshBatch,
-  projectProviderDetail,
-  projectProviderSummary
+  projectProviderDetail
 } = require("../../public/libs/quota-mcp.js");
 const {
   createMcpHandlers,
@@ -20,34 +19,93 @@ const {
 
 const NOW = Date.parse("2026-08-16T02:00:00.000Z");
 
-test("MCP projections reuse canonical status and meter percentage while redacting configuration", () => {
+test("MCP projections reuse canonical status, alert summary, and meter percentage while redacting configuration", () => {
   const provider = projectedProvider({
     status: "error",
-    lastError: "URL: https://secret.example.com/private/quota Body: sk-secret"
+    lastError: "URL: https://secret.example.com/private/quota Body: sk-secret",
+    secondaryCredential: "team-secret-xyz"
   });
   const detail = projectProviderDetail(provider, { nowMs: NOW, staleAfterMinutes: 60 });
   assert.equal(detail.status, "error");
   assert.equal(detail.error.code, "refresh_failed");
+  assert.equal(detail.alertState, "none");
+  assert.equal(detail.activeAlertCount, 0);
+  assert.deepEqual(detail.alerts, []);
   assert.equal(detail.primaryMeter.remainingPercent, 25);
   assert.equal(detail.meters[0].remainingPercent, provider.snapshot.meters[0].remainingPercent);
 
   const serialized = JSON.stringify(detail);
-  for (const secret of ["secret.example.com", "/private/quota", "sk-secret", "raw.private.balance"]) {
+  for (const secret of [
+    "secret.example.com",
+    "/private/quota",
+    "sk-secret",
+    "team-secret-xyz",
+    "raw.private.balance"
+  ]) {
     assert.equal(serialized.includes(secret), false, secret);
   }
-  for (const field of ["baseUrl", "requestPath", "requestHeaders", "requestBody", "jsonPaths", "apiKey"]) {
+  for (const field of [
+    "baseUrl",
+    "requestPath",
+    "requestHeaders",
+    "requestBody",
+    "jsonPaths",
+    "apiKey",
+    "secondaryCredential"
+  ]) {
     assert.equal(Object.hasOwn(detail, field), false, field);
   }
 });
 
-test("overview and health reports share status, primary meter, totals, and percentage rules", () => {
+test("overview and health reports evaluate v3 custom low_balance rules, heterogeneous units, and global percentage fallbacks", () => {
   const providers = [
-    projectedProvider(),
+    projectedProvider({
+      id: "deepseek",
+      name: "DeepSeek",
+      alertConfig: {
+        enabled: true,
+        notify: true,
+        cooldownMinutes: 120,
+        alertOnError: false,
+        defaultRule: {
+          remainingBelow: 10,
+          criticalRemainingBelow: 2,
+          remainingPercentBelow: null,
+          criticalPercentBelow: null
+        },
+        meterRules: {}
+      },
+      snapshot: {
+        primaryMeterId: "balance-cny",
+        meters: [
+          projectedMeter({
+            id: "balance-cny",
+            label: "CNY 可用余额",
+            remaining: 1.5,
+            used: null,
+            limit: null,
+            unit: "CNY",
+            remainingPercent: null
+          }),
+          // Secondary USD meter must NOT trigger defaultRule.remainingBelow (10 CNY)!
+          projectedMeter({
+            id: "balance-usd",
+            label: "USD 可用余额",
+            remaining: 5,
+            used: null,
+            limit: null,
+            unit: "USD",
+            remainingPercent: null
+          })
+        ]
+      }
+    }),
     projectedProvider({
       id: "provider-2",
       name: "Second",
       status: "unconfigured",
       hasApiKey: false,
+      credentialConfigured: false,
       snapshot: {
         primaryMeterId: "balance",
         meters: [projectedMeter({ remaining: 5, used: 95, remainingPercent: 5 })]
@@ -62,15 +120,36 @@ test("overview and health reports share status, primary meter, totals, and perce
     unavailable: 0,
     pending: 0
   });
-  assert.deepEqual(overview.totalsByUnit, [{ unit: "USD", total: 30 }]);
+  assert.deepEqual(overview.totalsByUnit, [
+    { unit: "CNY", total: 1.5 },
+    { unit: "USD", total: 10 }
+  ]);
+  assert.equal(overview.providers[0].alertState, "critical");
+  assert.equal(overview.providers[0].activeAlertCount, 1);
 
   const health = createHealthReport(
     providers,
-    { remainingPercentBelow: 10, staleAfterMinutes: 60 },
+    { remainingPercentBelow: 10, staleAfterMinutes: 60, useProviderAlertRules: true },
     { nowMs: NOW }
   );
+  const lowBalanceIssues = health.issues.filter((issue) => issue.code === "low_balance");
+  assert.equal(lowBalanceIssues.length, 1);
+  assert.equal(lowBalanceIssues[0].meterId, "balance-cny");
+  assert.equal(lowBalanceIssues[0].severity, "error");
+  assert.equal(lowBalanceIssues[0].remaining, 1.5);
+  assert.equal(lowBalanceIssues[0].threshold, 2);
+  assert.equal(lowBalanceIssues[0].unit, "CNY");
+
   assert.ok(health.issues.some((issue) => issue.code === "missing_credential"));
   assert.ok(health.issues.some((issue) => issue.code === "low_remaining" && issue.remainingPercent === 5));
+
+  // Opting out of provider rules suppresses custom low_balance
+  const healthNoCustom = createHealthReport(
+    providers,
+    { remainingPercentBelow: 10, staleAfterMinutes: 60, useProviderAlertRules: false },
+    { nowMs: NOW }
+  );
+  assert.equal(healthNoCustom.issues.some((issue) => issue.code === "low_balance"), false);
 });
 
 test("MCP input guards reject aliases, unknown fields, duplicates, and invalid selections", () => {
@@ -89,12 +168,37 @@ test("all seven real handler results validate against generated schemas with Ajv
   const manifest = JSON.parse(readFileSync("public/plugin.json", "utf8"));
   const ajv = new Ajv({ allErrors: true, allowUnionTypes: true, strict: true });
   const providers = [
-    projectedProvider(),
+    projectedProvider({
+      alertConfig: {
+        enabled: true,
+        notify: true,
+        cooldownMinutes: 120,
+        alertOnError: false,
+        defaultRule: { remainingBelow: 30, remainingPercentBelow: null, criticalRemainingBelow: null, criticalPercentBelow: null },
+        meterRules: {}
+      },
+      alerts: [
+        {
+          code: "low_balance",
+          severity: "warning",
+          meterId: "balance",
+          meterLabel: "可用额度",
+          remaining: 25,
+          remainingPercent: 25,
+          unit: "USD",
+          threshold: 30,
+          message: "剩余 25 USD，低于阈值 30 USD"
+        }
+      ],
+      alertState: "warning",
+      activeAlertCount: 1
+    }),
     projectedProvider({
       id: "provider-2",
       name: "Provider Two",
       status: "unconfigured",
       hasApiKey: false,
+      credentialConfigured: false,
       snapshot: null,
       lastCheckedAt: null
     })
@@ -137,14 +241,23 @@ test("all seven real handler results validate against generated schemas with Ajv
     async listOfficialProviderPresets() {
       return [
         {
-          id: "deepseek-api",
-          name: "DeepSeek API",
+          id: "xai-billing",
+          name: "xAI / Grok 余额",
           category: "api",
           categoryLabel: "按量 API",
-          credentialLabel: "API Key",
-          credentialPlaceholder: "sk-...",
+          credentialLabel: "Management API Key",
+          credentialPlaceholder: "xai-...",
           credentialHelp: "",
-          defaultUnit: "CNY",
+          credentialFieldCount: 2,
+          secondaryCredential: {
+            key: "teamId",
+            label: "Team ID（可选）",
+            placeholder: "",
+            help: "",
+            required: false,
+            sensitive: false
+          },
+          defaultUnit: "USD",
           supportsManualLimit: true,
           supportsCurrencyOverride: false
         }
@@ -160,10 +273,13 @@ test("all seven real handler results validate against generated schemas with Ajv
     }
   };
   let floatingOpen = true;
+  let floatingDensity = "expanded";
   const floatingController = {
     isOpen: () => floatingOpen,
-    async open() {
+    getPrefs: () => ({ density: floatingDensity }),
+    async open(opts) {
       floatingOpen = true;
+      if (opts?.density) floatingDensity = opts.density;
     },
     async close() {
       floatingOpen = false;
@@ -174,12 +290,16 @@ test("all seven real handler results validate against generated schemas with Ajv
     quota_overview: {},
     quota_provider_detail: { providerId: "provider-1" },
     quota_refresh: { scope: "selected", providerIds: ["provider-1"] },
-    quota_health_check: { remainingPercentBelow: 20, staleAfterMinutes: 60 },
+    quota_health_check: { remainingPercentBelow: 20, staleAfterMinutes: 60, useProviderAlertRules: true },
     quota_supported_platforms: { category: "api" },
-    quota_floating_window: { action: "close" },
+    quota_floating_window: { action: "open", density: "compact" },
     quota_set_floating_visibility: { providerId: "provider-1", visible: false }
   };
-  const ctx = { async sendProgress(event) { progressEvents.push(event); } };
+  const ctx = {
+    async sendProgress(event) {
+      progressEvents.push(event);
+    }
+  };
 
   for (const [toolName, input] of Object.entries(inputs)) {
     const tool = manifest.tools[toolName];
@@ -191,6 +311,13 @@ test("all seven real handler results validate against generated schemas with Ajv
     const serialized = JSON.stringify(output);
     for (const secret of ["secret.example.com", "/private/quota", "sk-secret", "raw.private.balance"]) {
       assert.equal(serialized.includes(secret), false, `${toolName}: ${secret}`);
+    }
+    if (toolName === "quota_floating_window") {
+      assert.equal(output.density, "compact");
+    }
+    if (toolName === "quota_supported_platforms") {
+      assert.equal(output.platforms[0].credentialFieldCount, 2);
+      assert.equal(output.platforms[0].secondaryCredentialLabel, "Team ID（可选）");
     }
   }
   assert.ok(progressEvents.length >= 4);

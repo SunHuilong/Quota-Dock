@@ -1,13 +1,15 @@
 export type ThemeMode = "system" | "light" | "dark";
 
 const THEME_STORAGE_KEY = "quota-dock/theme-mode";
+const THEME_CHANNEL_NAME = "quota-dock/theme-mode";
 const systemDarkMode = window.matchMedia("(prefers-color-scheme: dark)");
 const listeners = new Set<(mode: ThemeMode) => void>();
 
 let themeMode = readStoredThemeMode();
 let initialized = false;
+let themeChannel: BroadcastChannel | null = null;
 
-function normalizeThemeMode(value: string | null): ThemeMode {
+function normalizeThemeMode(value: string | null | undefined): ThemeMode {
   return value === "light" || value === "dark" || value === "system" ? value : "system";
 }
 
@@ -19,8 +21,20 @@ function readStoredThemeMode(): ThemeMode {
   }
 }
 
-function effectiveTheme(mode: ThemeMode) {
-  return mode === "system" ? (systemDarkMode.matches ? "dark" : "light") : mode;
+function isSystemDark(): boolean {
+  try {
+    const utoolsApi = (window as { utools?: { isDarkColors?: () => boolean } }).utools;
+    if (utoolsApi && typeof utoolsApi.isDarkColors === "function") {
+      return Boolean(utoolsApi.isDarkColors());
+    }
+  } catch {
+    // Fallback to prefers-color-scheme media query.
+  }
+  return Boolean(systemDarkMode.matches);
+}
+
+function effectiveTheme(mode: ThemeMode): "light" | "dark" {
+  return mode === "system" ? (isSystemDark() ? "dark" : "light") : mode;
 }
 
 function applyTheme() {
@@ -36,6 +50,18 @@ function notifyThemeMode() {
   }
 }
 
+function syncExternalThemeMode(rawMode: string | null | undefined) {
+  const nextMode = normalizeThemeMode(rawMode);
+  if (nextMode === themeMode) {
+    applyTheme();
+    return;
+  }
+
+  themeMode = nextMode;
+  applyTheme();
+  notifyThemeMode();
+}
+
 function handleSystemThemeChange() {
   if (themeMode === "system") {
     applyTheme();
@@ -43,18 +69,14 @@ function handleSystemThemeChange() {
 }
 
 function handleThemeStorage(event: StorageEvent) {
-  if (event.key !== THEME_STORAGE_KEY) {
+  if (event.key !== null && event.key !== THEME_STORAGE_KEY) {
     return;
   }
+  syncExternalThemeMode(event.newValue ?? readStoredThemeMode());
+}
 
-  const nextMode = normalizeThemeMode(event.newValue);
-  if (nextMode === themeMode) {
-    return;
-  }
-
-  themeMode = nextMode;
-  applyTheme();
-  notifyThemeMode();
+function handleWindowFocusOrVisibility() {
+  syncExternalThemeMode(readStoredThemeMode());
 }
 
 export function initializeTheme() {
@@ -67,6 +89,28 @@ export function initializeTheme() {
   initialized = true;
   systemDarkMode.addEventListener("change", handleSystemThemeChange);
   window.addEventListener("storage", handleThemeStorage);
+  window.addEventListener("focus", handleWindowFocusOrVisibility);
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        handleWindowFocusOrVisibility();
+      }
+    });
+  }
+
+  if (typeof BroadcastChannel === "function") {
+    try {
+      themeChannel = new BroadcastChannel(THEME_CHANNEL_NAME);
+      themeChannel.addEventListener("message", (event: MessageEvent<{ mode?: string }>) => {
+        if (event.data && typeof event.data.mode === "string") {
+          syncExternalThemeMode(event.data.mode);
+        }
+      });
+    } catch {
+      themeChannel = null;
+    }
+  }
 }
 
 export function getThemeMode() {
@@ -84,6 +128,11 @@ export function setThemeMode(nextMode: ThemeMode) {
     window.localStorage.setItem(THEME_STORAGE_KEY, nextMode);
   } catch {
     // The current window still receives the selected theme when storage is unavailable.
+  }
+  try {
+    themeChannel?.postMessage({ mode: nextMode });
+  } catch {
+    // Ignore broadcast failure.
   }
   applyTheme();
   notifyThemeMode();
